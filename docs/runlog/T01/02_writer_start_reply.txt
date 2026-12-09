@@ -1,0 +1,52 @@
+Task Restatement
+Create the repository skeleton containing app, workers, llm, sources, planning, drafting, verify, publish, whatsapp, prompts, config, tests, bridge, and scripts.
+Configure Python 3.12 dependency, lint, type-check, and test tooling for uv in pyproject.toml, alongside an .env.example template containing no real secrets.
+Add a Linux-targeted Dockerfile and a docker-compose.yml provisioning Postgres with the pgvector extension.
+Provide PowerShell scripts in scripts/ (test.ps1, run.ps1, migrate.ps1, e2e.ps1) using uv run in place of a Makefile.
+Write tests first and implement a minimal FastAPI app so uv run pytest passes and uv run serves /health.
+Files to Create
+Root configuration & containers
+
+pyproject.toml
+.env.example
+Dockerfile
+docker-compose.yml
+.gitignore
+.dockerignore
+Application & tests
+
+app/__init__.py
+app/main.py
+tests/__init__.py
+tests/test_health.py
+Package & directory placeholders
+
+workers/__init__.py
+llm/__init__.py
+sources/__init__.py
+planning/__init__.py
+drafting/__init__.py
+verify/__init__.py
+publish/__init__.py
+whatsapp/__init__.py
+prompts/.gitkeep
+config/.gitkeep
+bridge/.gitkeep
+PowerShell task scripts
+scripts/test.ps1
+scripts/run.ps1
+scripts/migrate.ps1
+scripts/e2e.ps1
+Questions
+Dependencies in pyproject.toml: Should Task 1 include only the packages needed for /health, testing, linting, and type-checking (fastapi, uvicorn, pydantic, pytest, httpx, ruff, mypy), or should I also declare the rest of the core stack now (alembic, jinja2, pgvector, and a Postgres driver)?
+Postgres driver / ORM choice (if declared now): Do you plan to use psycopg (v3) directly, or SQLAlchemy 2.x + psycopg?
+/health behavior in Task 1: Should /health return a static 200 OK JSON response (e.g., {"status": "ok"}) for now so uv run pytest passes without requiring Postgres running, or should it already verify a live Postgres connection?
+Tooling for lint and type checks: Are ruff (lint + format) and mypy (strict mode) acceptable as the lint and type-check tools?
+config/models.yaml: Should Task 1 leave config/ with .gitkeep only, or create an empty/commented config/models.yaml stub now (with no model names)?
+Assumptions
+Flat repo layout: All top-level folders (app, workers, llm, etc.) live directly at the repository root rather than under a src/ directory, with pyproject.toml configured so uv run pytest resolves imports cleanly.
+Postgres + pgvector image: docker-compose.yml will use pgvector/pgvector:pg16 with a named volume, healthcheck, and credentials parameterized via .env variables (defaulting only to local dev placeholders in .env.example).
+Port and app entrypoint: FastAPI will expose app (and a create_app() factory) in app/main.py, served by uvicorn on port 8000 (configurable via APP_HOST / APP_PORT).
+Placeholder scripts: Until Alembic and e2e tests are introduced in later tasks, scripts/migrate.ps1 will wrap uv run alembic upgrade head and scripts/e2e.ps1 will wrap uv run pytest -m e2e (with the e2e marker registered in pyproject.toml).
+Test strategy for /health: tests/test_health.py will exercise the real FastAPI ASGI app through FastAPI's TestClient (backed by httpx) without mocking the endpoint or app.
+Cross-platform safety: All Python code will use pathlib and contain no Windows-specific imports; PowerShell scripts will live strictly in scripts/ outside the application packages and Docker image.

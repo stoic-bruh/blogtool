@@ -1,0 +1,347 @@
+pyproject.toml
+```toml
+[project]
+name = "clinic-blog-service"
+version = "0.1.0"
+description = "Autonomous blog service for health clinics"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115.0,<1.0.0",
+    "pydantic>=2.9.0,<3.0.0",
+    "uvicorn>=0.32.0,<1.0.0",
+]
+
+[dependency-groups]
+dev = [
+    "httpx>=0.27.0,<1.0.0",
+    "mypy>=1.11.0,<2.0.0",
+    "pytest>=8.3.0,<9.0.0",
+    "ruff>=0.6.0,<1.0.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+markers = [
+    "e2e: end-to-end tests requiring external services",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unused_configs = true
+files = [
+    "app",
+    "workers",
+    "llm",
+    "sources",
+    "planning",
+    "drafting",
+    "verify",
+    "publish",
+    "whatsapp",
+    "tests",
+]
+```
+
+.env.example
+```dotenv
+APP_ENV=development
+APP_HOST=127.0.0.1
+APP_PORT=8000
+LOG_LEVEL=INFO
+
+POSTGRES_USER=clinic_blog
+POSTGRES_PASSWORD=change_me
+POSTGRES_DB=clinic_blog
+POSTGRES_HOST=localhost
+POSTGRES_PORT=5432
+DATABASE_URL=postgresql+psycopg://clinic_blog:change_me@localhost:5432/clinic_blog
+```
+
+Dockerfile
+```dockerfile
+FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+
+WORKDIR /app
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy
+
+COPY pyproject.toml ./
+RUN uv sync --no-dev --no-install-project
+
+COPY app ./app
+COPY workers ./workers
+COPY llm ./llm
+COPY sources ./sources
+COPY planning ./planning
+COPY drafting ./drafting
+COPY verify ./verify
+COPY publish ./publish
+COPY whatsapp ./whatsapp
+COPY prompts ./prompts
+COPY config ./config
+COPY bridge ./bridge
+
+EXPOSE 8000
+
+CMD ["uv", "run", "--no-sync", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+```
+
+.dockerignore
+```plaintext
+.venv
+__pycache__
+*.py[cod]
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.git
+.env
+tests
+scripts
+```
+
+docker-compose.yml
+```yaml
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: clinic-blog-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-clinic_blog}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me}
+      POSTGRES_DB: ${POSTGRES_DB:-clinic_blog}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-clinic_blog} -d ${POSTGRES_DB:-clinic_blog}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  postgres_data:
+```
+
+tests/__init__.py
+```python
+"""Test suite package."""
+```
+
+tests/test_health.py
+```python
+"""Tests for the application health endpoint."""
+
+from fastapi.testclient import TestClient
+
+from app.main import app, create_app
+
+
+def test_health_endpoint_returns_ok() -> None:
+    """GET /health returns 200 OK with static status payload."""
+    client = TestClient(create_app())
+    response = client.get("/health")
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok"}
+
+
+def test_default_app_instance_serves_health() -> None:
+    """Module-level ASGI app serves GET /health."""
+    client = TestClient(app)
+    response = client.get("/health")
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok"}
+```
+
+app/__init__.py
+```python
+"""Application package."""
+```
+
+app/main.py
+```python
+"""FastAPI application entrypoint."""
+
+from fastapi import FastAPI
+from pydantic import BaseModel
+
+
+class HealthResponse(BaseModel):
+    """Response schema for the health check endpoint."""
+
+    status: str
+
+
+def health() -> HealthResponse:
+    """Return service health status."""
+    return HealthResponse(status="ok")
+
+
+def create_app() -> FastAPI:
+    """Construct and configure the FastAPI application."""
+    application = FastAPI(
+        title="Clinic Autonomous Blog Service",
+        version="0.1.0",
+    )
+    application.add_api_route(
+        "/health",
+        health,
+        methods=["GET"],
+        response_model=HealthResponse,
+        tags=["system"],
+    )
+    return application
+
+
+app: FastAPI = create_app()
+```
+
+workers/__init__.py
+```python
+"""Background workers package."""
+```
+
+llm/__init__.py
+```python
+"""LLM provider integration package."""
+```
+
+sources/__init__.py
+```python
+"""Approved source document ingestion and retrieval package."""
+```
+
+planning/__init__.py
+```python
+"""Monthly topic planning package."""
+```
+
+drafting/__init__.py
+```python
+"""Article drafting package."""
+```
+
+verify/__init__.py
+```python
+"""Fact-checking and live verification package."""
+```
+
+publish/__init__.py
+```python
+"""Website publishing package."""
+```
+
+whatsapp/__init__.py
+```python
+"""WhatsApp notification and hold-workflow package."""
+```
+
+prompts/.gitkeep
+```plaintext
+# Keep directory in version control.
+```
+
+config/.gitkeep
+```plaintext
+# Keep directory in version control.
+```
+
+bridge/.gitkeep
+```plaintext
+# Keep directory in version control.
+```
+
+scripts/test.ps1
+```powershell
+$ErrorActionPreference = "Stop"
+uv run pytest
+exit $LASTEXITCODE
+```
+
+scripts/run.ps1
+```powershell
+$ErrorActionPreference = "Stop"
+$appHost = if ($env:APP_HOST) { $env:APP_HOST } else { "127.0.0.1" }
+$appPort = if ($env:APP_PORT) { $env:APP_PORT } else { "8000" }
+uv run uvicorn app.main:app --host $appHost --port $appPort --reload
+exit $LASTEXITCODE
+```
+
+scripts/migrate.ps1
+```powershell
+$ErrorActionPreference = "Stop"
+uv run alembic upgrade head
+exit $LASTEXITCODE
+```
+
+scripts/e2e.ps1
+```powershell
+$ErrorActionPreference = "Stop"
+uv run pytest -m e2e
+exit $LASTEXITCODE
+```
+
+Shell Commands (PowerShell)
+
+Install / sync dependencies:
+```powershell
+uv sync
+```
+
+Run tests:
+```powershell
+uv run pytest
+# or via script:
+.\scripts\test.ps1
+```
+
+Run lint and formatting checks:
+```powershell
+uv run ruff check .
+uv run ruff format --check .
+```
+
+Run strict type checks:
+```powershell
+uv run mypy
+```
+
+Serve /health locally:
+```powershell
+uv run uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+# or via script:
+.\scripts\run.ps1
+```
+
+Verify Postgres + pgvector container starts cleanly:
+```powershell
+docker compose up -d postgres
+```
+
+Assumptions & Open Questions
+
+Assumptions:
+- `pyproject.toml` omits `[build-system]` so `uv` treats the workspace as a non-packaged multi-root application and installs dependencies cleanly without requiring setuptools/hatch package mapping across the 9 top-level domain folders.
+- `Dockerfile` uses `uv sync --no-dev --no-install-project` so container builds succeed before `uv.lock` is generated and can later switch to `--frozen` once `uv.lock` is committed.
+- `scripts/migrate.ps1` and `scripts/e2e.ps1` are wired to their target commands (`uv run alembic upgrade head` and `uv run pytest -m e2e`) and will become runnable once Alembic and `@pytest.mark.e2e` tests are introduced in subsequent tasks.
+- `docker-compose.yml` uses `pgvector/pgvector:pg16` with `${POSTGRES_*:-...}` fallbacks so it starts even before `.env` is copied from `.env.example`.
+
+Unsure / To Confirm in Later Tasks:
+- Whether you want `uv.lock` committed starting in Task 1 or once the DB dependencies are added in Task 2.
+- Whether the PHP bridge in `bridge/` will run inside a separate container in `docker-compose.yml` or be tested against a local PHP built-in server (`php -S`) during e2e tests.

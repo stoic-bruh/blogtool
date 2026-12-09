@@ -1,0 +1,9 @@
+Answers to your questions:
+1. Task 1 packages only (`fastapi`, `uvicorn`, `pydantic`, `pytest`, `httpx`, `ruff`, `mypy`) in `pyproject.toml`. DB/Alembic/Jinja/pgvector dependencies will be added in later tasks.
+2. For later DB tasks (Task 2+), we will use SQLAlchemy 2.x + psycopg (v3), so keep that in mind for `DATABASE_URL` format in `.env.example`, without declaring those packages yet in Task 1.
+3. `/health` returns static `200` JSON `{"status": "ok"}` in Task 1 so `uv run pytest` passes without Postgres running.
+4. Yes, `ruff` (lint + format) and `mypy` (strict) are approved.
+5. Leave `config/` with `config/.gitkeep` only in Task 1.
+6. Note: `.gitignore` already exists in the repo (`.env`, `.venv/`, `__pycache__/`, `.pytest_cache/`), so leave it untouched (or only add missing entries if strictly needed; prefer leaving it untouched). Your other assumptions are approved.
+
+Approved. Now write the tests and the code, following the output format exactly. Every file complete, path on its own line above each code block, then the commands to run.
