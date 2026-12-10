@@ -1,0 +1,2 @@
+Mechanical formatting fix applied by operator (per AGENTS.md):
+Ran `uv run ruff format llm/client.py` to wrap line 111-113 (`raise LLMConfigurationError("Invalid monthly_spend_cap_usd on clinic profile.") from exc`).

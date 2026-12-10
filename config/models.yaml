@@ -1,0 +1,23 @@
+default_monthly_spend_cap_usd: "50.00"
+
+tasks:
+  topic_planning:
+    provider: openai
+    model: gpt-4o-mini
+    max_tokens: 2048
+    input_cost_per_1m: "0.15"
+    output_cost_per_1m: "0.60"
+
+  article_drafting:
+    provider: openai
+    model: gpt-4o
+    max_tokens: 4096
+    input_cost_per_1m: "2.50"
+    output_cost_per_1m: "10.00"
+
+  fact_checking:
+    provider: gemini
+    model: gemini-2.5-flash
+    max_tokens: 2048
+    input_cost_per_1m: "0.15"
+    output_cost_per_1m: "0.60"

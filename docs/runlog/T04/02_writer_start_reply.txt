@@ -1,0 +1,21 @@
+### Task Restatement
+Build the `llm.call(task, messages, schema)` function that resolves model configuration per task from `config/models.yaml` and supports OpenAI, Gemini, and a test fake provider. It must validate structured JSON outputs against a schema, enforce per-task maximum token limits, and retry transient failures. It must record token and cost usage in `llm_usage` and block calls when a clinic's monthly spend cap is reached. Changing a model should require only editing `config/models.yaml`, verified by tests including monthly spend cap enforcement.
+
+### Planned Files to Create or Change
+- `config/models.yaml` — per-task model provider/name settings, max token limits, and pricing rates
+- `llm/__init__.py` — public `call(...)` entrypoint and exports
+- `llm/client.py` (or `llm/service.py`) — config loading, spend-cap enforcement, retry logic, schema validation, and `llm_usage` recording
+- `llm/providers.py` (or `llm/adapters.py`) — OpenAI, Gemini, and fake provider implementations
+- `tests/test_llm.py` — tests covering model config switching, schema validation, retries, token limits, `llm_usage` logging, and monthly spend cap enforcement
+
+### Assumptions
+- `llm.call(task, messages, schema)` will be called with a task name string, message list/dicts, and a schema type/definition (such as a Pydantic model class or JSON schema dict), and will return validated structured data alongside any context needed for tenant tracking (such as `clinic_id` passed explicitly or via kwargs/context).
+- Monthly spend cap tracking will aggregate `llm_usage` costs for the target `clinic_id` within the current calendar month (UTC) and compare against a configured monthly limit before making a billable provider call.
+- Pricing per token (input/output) and per-task token limits will live in `config/models.yaml`, while API keys (`OPENAI_API_KEY`, `GEMINI_API_KEY`) come from environment variables.
+- Transient errors (such as rate limits, timeouts, or 5xx responses) will use bounded retries with backoff, while schema validation failures or spend-cap breaches will fail explicitly without swallowing exceptions.
+
+### Questions & Clarifications Needed
+1. **Function signature & `clinic_id`:** What exact signature and return type do you expect for `llm.call(...)` (for example, `call(task: str, messages: ..., schema: ..., *, clinic_id: UUID | None = None)`), and should it return a parsed Pydantic/dict object or a result wrapper containing usage metadata?
+2. **Schema format:** Will `schema` always be a Pydantic `BaseModel` subclass, a JSON schema dictionary, or both?
+3. **Monthly spend cap source & scope:** Where is the monthly spend cap defined (per-clinic column/config, `config/models.yaml`, or an environment/default cap), and how should `clinic_id IS NULL` (system/non-clinic tasks) be handled for spend caps and `llm_usage`?
+4. **External SDKs & exact endpoints/parameters:** Are `openai` and `google-genai` (or another SDK/HTTP client) already installed or allowed in the environment, and can you confirm the exact structured-output parameters and usage fields you want used for OpenAI and Gemini?

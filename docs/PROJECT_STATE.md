@@ -1,123 +1,220 @@
-# PROJECT_STATE
+# PROJECT_STATE.md
 
-## Built So Far
-- **Task 1 (Project skeleton):** Completed and verified. `uv run pytest` passes and `app.main:app` serves `GET /health` (`{"status": "ok"}`).
-- **Task 2 (Database and tenant isolation):** Completed and verified. Alembic initial migration (`0001_initial_schema`) applies and rolls back cleanly with PostgreSQL + `pgvector`, and tenant-scoped repositories enforce `clinic_id` isolation, input validation, and Section 5 post lifecycle rules.
-- **Task 3 (Job runner):** Completed and verified. Added `JobStatus`, `idempotency_key` deduplication on `JobRepository.enqueue`, `SystemJobRepository` for `clinic_id IS NULL` jobs, `JobRegistry`, and `JobRunner` with `FOR UPDATE SKIP LOCKED` concurrency, capped exponential backoff retries, error recording, and clinic-scoped job loading.
-- **Verification Status:** `14 passed` in `pytest` (including 9 new tests in `tests/test_job_runner.py`), plus `ruff check`, `ruff format --check`, and strict `mypy` all pass.
+**Current Milestone:** Task 4 (LLM Layer) Complete
+**Verification Status:** All checks passing — `pytest` (18 passed), `ruff check`, `ruff format --check`, and strict `mypy`.
+
+---
+
+## Completed Tasks
+
+- **Task 1 — Project Skeleton:** FastAPI app factory, health endpoint, project tooling (`uv`, `ruff`, `mypy`, `pytest`), and migration script.
+- **Task 2 — Database & Tenant Isolation:** 11 SQLAlchemy ORM tables, `0001_initial_schema` Alembic migration, pgvector embedding dimension config (`1536`), tenant-scoped and system-level repositories, and post status transition guards.
+- **Task 3 — Job Runner:** `JobStatus`, idempotent `JobRepository.enqueue`, `SystemJobRepository`, `JobRegistry`, and `JobRunner` using PostgreSQL `FOR UPDATE SKIP LOCKED` with retry backoff.
+- **Task 4 — LLM Layer:** YAML-configured multi-provider LLM abstraction (`OpenAIProvider`, `GeminiProvider`, `FakeLLMProvider`), per-clinic monthly spend cap enforcement, transient retry with backoff, `max_tokens` enforcement, Pydantic/JSON Schema validation, and `LLMUsage` recording.
+
+---
 
 ## File Tree
+
 ```text
 .
-├── .dockerignore
-├── .env.example
-├── .gitignore
-├── Dockerfile
-├── alembic.ini
+├── docs/PROJECT_STATE.md
+├── pyproject.toml
+├── uv.lock
 ├── alembic/
-│   ├── env.py
-│   ├── script.py.mako
 │   └── versions/
 │       └── 0001_initial_schema.py
 ├── app/
-│   ├── __init__.py
-│   ├── db/
-│   │   ├── __init__.py
-│   │   ├── models.py
-│   │   ├── repositories.py
-│   │   └── session.py
-│   └── main.py
-├── bridge/
-│   └── .gitkeep
+│   ├── main.py
+│   └── db/
+│       ├── __init__.py
+│       ├── models.py
+│       ├── repositories.py
+│       └── session.py
 ├── config/
-│   └── .gitkeep
-├── docs/
-│   └── PROJECT_STATE.md
-├── docker-compose.yml
-├── drafting/
-│   └── __init__.py
+│   └── models.yaml
 ├── llm/
-│   └── __init__.py
-├── planning/
-│   └── __init__.py
-├── prompts/
-│   └── .gitkeep
-├── publish/
-│   └── __init__.py
-├── pyproject.toml
-├── scripts/
-│   ├── e2e.ps1
-│   ├── migrate.ps1
-│   ├── run.ps1
-│   └── test.ps1
-├── sources/
-│   └── __init__.py
-├── tests/
 │   ├── __init__.py
-│   ├── conftest.py
-│   ├── test_health.py
-│   ├── test_job_runner.py
-│   ├── test_migrations.py
-│   └── test_tenant_isolation.py
-├── uv.lock
-├── verify/
-│   └── __init__.py
-├── whatsapp/
-│   └── __init__.py
+│   ├── client.py
+│   └── providers.py
+├── scripts/
+│   └── migrate.ps1
+├── tests/
+│   ├── test_llm.py          # 4 tests (Task 4)
+│   └── ...                  # 14 tests (Tasks 1–3; 18 tests total)
 └── workers/
     ├── __init__.py
     ├── registry.py
     └── runner.py
 ```
 
-## Public Interfaces & Signatures
-- `app/main.py`:
-  - `HealthResponse`, `health()`, `create_app()`, `app`
-- `app/db/session.py`:
-  - `get_database_url()`, `create_db_engine()`, `create_session_factory()`, `get_session()`
-- `app/db/models.py`:
-  - Constants & Enums: `EMBEDDING_DIMENSIONS = 1536`, `PostStatus(StrEnum)`, `JobStatus(StrEnum)` (`QUEUED`, `RUNNING`, `COMPLETED`, `FAILED`)
-  - ORM Models: `Base`, `Clinic`, `SourceDocument`, `SourceChunk`, `ContentPlan`, `PlanItem`, `Post`, `PostVersion`, `Job`, `Notification`, `PublishLog`, `LLMUsage`
-- `app/db/repositories.py`:
-  - Lifecycle & Errors: `ALLOWED_POST_TRANSITIONS`, `PREVIEW_OR_PUBLISH_ELIGIBLE_STATUSES`, `InvalidPostStatusTransitionError`
-  - Repositories: `ClinicRepository`, `SystemSourceRepository`, `SourceRepository`, `ContentPlanRepository`, `PlanItemRepository`, `PostRepository`, `PostVersionRepository`, `JobRepository` (including `enqueue(...)` with `idempotency_key` deduplication), `SystemJobRepository` (`enqueue(...) -> Job`, `get_by_id(job_id: uuid.UUID) -> Job | None`), `NotificationRepository`, `PublishLogRepository`, `LLMUsageRepository`
-- `app/db/__init__.py`:
-  - Re-exports session helpers, ORM models, `PostStatus`, `JobStatus`, `InvalidPostStatusTransitionError`, and all repository classes (including `SystemJobRepository`).
-- `workers/registry.py`:
-  - Types & Errors: `JobHandler = Callable[[Session, Job], None]`, `JobHandlerRegistrationError(ValueError)`, `JobHandlerNotFoundError(LookupError)`
-  - `JobRegistry`: `register`, `handler`, `lookup`, `get`, `registered_types`
-- `workers/runner.py`:
-  - Functions: `calculate_backoff_seconds(attempt, *, base_delay_seconds, max_backoff_seconds) -> float`
-  - Config & Results: `WorkerConfig` (`max_attempts=3`, `base_delay_seconds=60.0`, `max_backoff_seconds=3600.0`, `poll_interval_seconds=1.0`), `JobExecutionResult`
-  - `JobRunner`: `run_once() -> JobExecutionResult | None`, `run_forever(*, stop_event=None, max_jobs=None) -> list[JobExecutionResult]`
-- `workers/__init__.py`:
-  - Re-exports `JobExecutionResult`, `JobHandler`, `JobHandlerNotFoundError`, `JobHandlerRegistrationError`, `JobRegistry`, `JobRunner`, `WorkerConfig`, `calculate_backoff_seconds`.
+---
+
+## Dependencies Added (Task 4)
+
+- Runtime (`pyproject.toml`, `uv.lock` updated): `pyyaml>=6.0.4`, `openai>=3.66.0`, `google-genai>=3.9.0`
+- Dev: `types-pyyaml`
+
+---
+
+## Public Module Interfaces & Signatures
+
+### `app/main.py`
+- `HealthResponse`
+- `health()`
+- `create_app()`
+- `app`
+
+### `app/db/session.py`
+- `get_database_url()`
+- `create_db_engine()`
+- `create_session_factory()`
+- `get_session()`
+
+### `app/db/models.py`
+- `EMBEDDING_DIMENSIONS = 1536`
+- Enums: `PostStatus`, `JobStatus`
+- ORM Base & Models: `Base`, `Clinic`, `SourceDocument`, `SourceChunk`, `ContentPlan`, `PlanItem`, `Post`, `PostVersion`, `Job`, `Notification`, `PublishLog`, `LLMUsage`
+
+### `app/db/repositories.py`
+- Constants & Exceptions:
+  - `ALLOWED_POST_TRANSITIONS`
+  - `PREVIEW_OR_PUBLISH_ELIGIBLE_STATUSES`
+  - `InvalidPostStatusTransitionError`
+- Repositories:
+  - `ClinicRepository`
+  - `SystemSourceRepository`
+  - `SourceRepository`
+  - `ContentPlanRepository`
+  - `PlanItemRepository`
+  - `PostRepository`
+  - `PostVersionRepository`
+  - `JobRepository` (includes idempotent `enqueue`)
+  - `SystemJobRepository`
+  - `NotificationRepository`
+  - `PublishLogRepository`
+  - `LLMUsageRepository`
+
+### `app/db/__init__.py`
+- Re-exports session helpers, ORM models, enums, and repositories from `app.db.session`, `app.db.models`, and `app.db.repositories`.
+
+### `workers/registry.py`
+- `JobHandler`
+- `JobHandlerRegistrationError`
+- `JobHandlerNotFoundError`
+- `JobRegistry`
+
+### `workers/runner.py`
+- `calculate_backoff_seconds`
+- `WorkerConfig`
+- `JobExecutionResult`
+- `JobRunner`
+
+### `workers/__init__.py`
+- Re-exports all public symbols from `workers.registry` and `workers.runner`.
+
+### `llm/providers.py`
+- Exceptions:
+  - `LLMError`
+  - `TransientLLMError`
+  - `LLMConfigurationError`
+  - `SchemaValidationError`
+  - `SpendCapExceededError`
+- Data Models & Protocol:
+  - `TaskModelConfig`
+  - `ProviderResponse`
+  - `LLMProvider` (`Protocol`)
+- Provider Implementations:
+  - `OpenAIProvider`
+  - `GeminiProvider`
+  - `FakeLLMProvider`
+
+### `llm/client.py`
+- `LoadedModelsConfig`
+- `load_models_config(config_path: Path | None = None) -> LoadedModelsConfig`
+- `call(task: str, messages: Sequence[Mapping[str, Any]], schema: type[TModel] | dict[str, Any], *, session: Session, clinic_id: uuid.UUID, provider_override: LLMProvider | None = None, config_path: Path | None = None) -> TModel | dict[str, Any]`
+  - Enforces per-clinic monthly spend cap from `clinic.profile["monthly_spend_cap_usd"]` or `default_monthly_spend_cap_usd`.
+  - Retries `TransientLLMError` with backoff.
+  - Enforces configured `max_tokens`.
+  - Validates structured output against Pydantic model or JSON Schema.
+  - Persists an `LLMUsage` row for usage and cost tracking.
+
+### `llm/__init__.py`
+- Re-exports `call`, `load_models_config`, `LoadedModelsConfig`, `FakeLLMProvider`, `GeminiProvider`, `OpenAIProvider`, `LLMProvider`, `ProviderResponse`, `TaskModelConfig`, `LLMError`, `TransientLLMError`, `LLMConfigurationError`, `SchemaValidationError`, and `SpendCapExceededError`.
+
+### `config/models.yaml`
+- `default_monthly_spend_cap_usd: "50.00"`
+- Configured tasks: `topic_planning`, `article_drafting`, `fact_checking`
+- Per-task keys: `provider`, `model`, `max_tokens`, `input_cost_per_1m`, `output_cost_per_1m`
+
+---
 
 ## Environment Variables
-- **App / Database:** `APP_ENV`, `APP_HOST`, `APP_PORT`, `LOG_LEVEL`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, `POSTGRES_HOST`, `POSTGRES_PORT`, `DATABASE_URL`
-- **Test-Only:** `TEST_DATABASE_URL`, `CI`, `ALLOW_DB_SKIP`
+
+### Application & Database
+- `APP_ENV`
+- `APP_HOST`
+- `APP_PORT`
+- `LOG_LEVEL`
+- `POSTGRES_USER`
+- `POSTGRES_PASSWORD`
+- `POSTGRES_DB`
+- `POSTGRES_HOST`
+- `POSTGRES_PORT`
+- `DATABASE_URL`
+
+### LLM Providers
+- `OPENAI_API_KEY` (required when invoking `OpenAIProvider`)
+- `GEMINI_API_KEY` (required when invoking `GeminiProvider`)
+
+### Test-Only
+- `TEST_DATABASE_URL`
+- `CI`
+- `ALLOW_DB_SKIP`
+
+---
 
 ## Database Tables & Migrations
-- `0001_initial_schema`: 11 tables (`clinics`, `source_documents`, `source_chunks`, `content_plans`, `plan_items`, `posts`, `post_versions`, `jobs`, `notifications`, `publish_logs`, `llm_usage`) using PostgreSQL + `pgvector` (`1536`-dimension embeddings). No new migrations were required for Task 3 (`jobs` already stores status, attempts, scheduling, `last_error`, `clinic_id`, and `idempotency_key`).
+
+### Migrations
+- `0001_initial_schema` — creates all 11 initial tables (no additional migrations needed for Task 4; LLM tracking uses existing `LLMUsage` and `Clinic` tables).
+
+### Tables (11)
+1. `Clinic` — tenant root (stores `profile`, including optional `monthly_spend_cap_usd`)
+2. `SourceDocument` — clinic source materials
+3. `SourceChunk` — chunked text with vector embeddings (`EMBEDDING_DIMENSIONS = 1536`)
+4. `ContentPlan` — clinic content schedules/plans
+5. `PlanItem` — individual planned content entries
+6. `Post` — blog post entities governed by `PostStatus` transitions
+7. `PostVersion` — versioned post drafts/revisions
+8. `Job` — background job queue records governed by `JobStatus`
+9. `Notification` — clinic/user notifications
+10. `PublishLog` — publishing audit trail
+11. `LLMUsage` — per-clinic LLM call token/cost records
+
+---
 
 ## Decisions Made
-- **PostgreSQL + `pgvector` as primary data and vector store:** Managed through SQLAlchemy and Alembic (`0001_initial_schema`) with `1536`-dimension embeddings on `source_chunks`.
-- **Repository-enforced tenant isolation:** All tenant-owned entities require explicit `clinic_id` scoping in their repositories; system-level operations (`clinic_id IS NULL`) are isolated into dedicated `SystemSourceRepository` and `SystemJobRepository` classes to prevent accidental cross-tenant access.
-- **Explicit post state machine:** Post status changes are validated against `ALLOWED_POST_TRANSITIONS` and `PREVIEW_OR_PUBLISH_ELIGIBLE_STATUSES`, raising `InvalidPostStatusTransitionError` on invalid transitions.
-- **Postgres-backed job queue (`FOR UPDATE SKIP LOCKED`):** Implemented directly on the `jobs` table rather than introducing an external broker, ensuring safe multi-worker claiming and single-execution guarantees.
-- **Idempotent enqueueing and capped exponential backoff:** Both `JobRepository.enqueue` and `SystemJobRepository.enqueue` deduplicate jobs via `idempotency_key` (`pg_insert ... on_conflict_do_nothing` / `IntegrityError` handling). `JobRunner` retries transient errors using `calculate_backoff_seconds` up to `WorkerConfig.max_attempts` (default `3`), records `last_error`, transitions exhausted or unregistered job types to `JobStatus.FAILED`, and loads jobs within clinic scope.
 
-## Known Issues
-- `scripts/migrate.ps1` has `$ErrorActionPreference = "Stop"`, which causes PowerShell to throw a `NativeCommandError` when Alembic writes `INFO` logs to `stderr`; running `uv run alembic upgrade head` directly works cleanly.
+- **Repository-Enforced Tenant Isolation:** All clinic-owned data is accessed through clinic-scoped repositories; cross-tenant worker/system operations are explicitly isolated in `SystemSourceRepository` and `SystemJobRepository`.
+- **Explicit Post Lifecycle State Machine:** Status changes are validated against `ALLOWED_POST_TRANSITIONS` and `PREVIEW_OR_PUBLISH_ELIGIBLE_STATUSES`, raising `InvalidPostStatusTransitionError` on invalid transitions.
+- **PostgreSQL-Backed Job Queue:** Uses `FOR UPDATE SKIP LOCKED` for safe concurrent worker claiming, idempotent `JobRepository.enqueue`, and backoff scheduling via `calculate_backoff_seconds`.
+- **YAML-Driven Model Routing:** Task-to-provider/model mappings, token limits, and pricing live in `config/models.yaml`, allowing model swaps without code changes.
+- **Provider Abstraction & Testability:** LLM calls target the `LLMProvider` protocol (`OpenAIProvider`, `GeminiProvider`), with `provider_override` and `FakeLLMProvider` enabling deterministic offline tests.
+- **Cost & Output Guardrails in `llm.client.call`:** Monthly spend caps are checked against `LLMUsage` before provider invocation (per-clinic `clinic.profile["monthly_spend_cap_usd"]` falling back to `default_monthly_spend_cap_usd: "50.00"`), responses are validated against Pydantic or JSON Schema, transient failures are retried with backoff, and every call records an `LLMUsage` row.
+- **Strict Quality Gates:** All changes must pass `pytest`, `ruff check`, `ruff format --check`, and strict `mypy`.
 
-## Still Unfinished
-- **Domain & pipeline packages (currently empty scaffolds):**
-  - `sources/`: Document ingestion, text chunking, and embedding generation for clinic and system sources.
-  - `llm/`: LLM provider client wrapper, structured generation, and `llm_usage` token/cost logging.
-  - `prompts/` and `config/`: Prompt templates and clinic/application configuration assets.
-  - `planning/`: Content plan (`content_plans`) and topic/item (`plan_items`) generation jobs.
-  - `drafting/`: Post drafting and `post_versions` creation workflows.
-  - `verify/`: Pre-preview and pre-publish verification/guardrail checks.
-  - `publish/`: Channel publishing adapters and `publish_logs` persistence.
-  - `whatsapp/` and `bridge/`: WhatsApp messaging integration, approval notifications (`notifications`), and external bridge services.
-- **Application & worker entrypoints:** FastAPI endpoints beyond `GET /health` and background worker process startup wiring in runtime scripts / `docker-compose.yml`.
+---
+
+## Known Issues & Unfinished Work
+
+### Known Issues
+- `scripts/migrate.ps1` sets `$ErrorActionPreference = "Stop"`, causing PowerShell to throw a `NativeCommandError` when Alembic writes `INFO` logs to `stderr`. **Workaround:** run `uv run alembic upgrade head` directly.
+
+### Unfinished / Upcoming Work
+- Source ingestion, chunking, and embedding generation pipeline (`SourceDocument` / `SourceChunk`).
+- Concrete job handlers registered in `JobRegistry` for content workflows (`topic_planning`, `article_drafting`, `fact_checking`, publishing, and notifications).
+- Content planning, drafting, versioning, fact-checking, and publishing orchestration services.
+- HTTP API endpoints beyond `/health` (clinic management, source upload, content plans, post preview/approval/publishing).
+- Worker entrypoint / process runner wiring and end-to-end integration tests across ingestion, LLM generation, and publishing.
+- Fixing `scripts/migrate.ps1` stderr handling for PowerShell.

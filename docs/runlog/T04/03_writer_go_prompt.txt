@@ -1,0 +1,17 @@
+Approved with these answers to your 4 questions. Now write the tests and the code, following the output format exactly. Every file complete, path on its own line above each code block, then the commands to run.
+
+1. Signature & `clinic_id`:
+   - `llm_usage.clinic_id` is `NOT NULL` in `app/db/models.py`, so require `clinic_id: uuid.UUID` and `session: Session`:
+     `llm.call(task: str, messages: Sequence[Mapping[str, Any]], schema: type[TModel] | dict[str, Any], *, session: Session, clinic_id: uuid.UUID, provider_override: LLMProvider | None = None, config_path: Path | None = None) -> TModel | dict[str, Any]`
+   - Return the validated Pydantic `BaseModel` instance when `schema` is a `BaseModel` subclass, or a validated `dict[str, Any]` when `schema` is a JSON schema dict.
+2. Schema format: Support both Pydantic `BaseModel` subclasses and JSON schema dicts (validating JSON output against the schema).
+3. Monthly spend cap:
+   - Read per-clinic override from `clinic.profile.get("monthly_spend_cap_usd")` (if present), otherwise fall back to a default monthly spend cap in `config/models.yaml` (e.g. `default_monthly_spend_cap_usd: "50.00"`).
+   - Aggregate `llm_usage.cost` for `clinic_id` in the current UTC calendar month before calling the provider; raise a clear `SpendCapExceededError` if current spend >= cap.
+4. Dependencies & installed SDKs (`pyyaml==6.0.4`, `types-pyyaml`, `openai==3.66.0`, `google-genai==3.9.0` are already installed in `.venv`):
+   - OpenAI (`openai==3.66.0`): `openai.OpenAI(api_key=...)` using `client.chat.completions.parse(model=..., messages=..., max_completion_tokens=..., response_format=...)` (or `client.responses.parse(...)` / JSON mode for dict schemas).
+   - Gemini (`google-genai==3.9.0`): `genai.Client(api_key=...)` using `client.models.generate_content(model=..., contents=..., config=types.GenerateContentConfig(system_instruction=..., max_output_tokens=..., response_mime_type="application/json", response_schema=...))`.
+   - Include a fake provider for tests (usable both via `provider: fake` in a temp `models.yaml` or `provider_override` in tests).
+   - Put starter model IDs in `config/models.yaml` (e.g., `gpt-4o-mini`, `gpt-4o`, `gemini-2.5-flash`) with `max_tokens`, `input_cost_per_1m`, `output_cost_per_1m` so changing a model only requires editing `config/models.yaml`.
+
+Reminder: Python 3.12, `mypy --strict`, `ruff check .`, `ruff format --check .`. Do not edit `pyproject.toml` (dependencies are already installed). Give every file in full, path on its own line above each code block.
