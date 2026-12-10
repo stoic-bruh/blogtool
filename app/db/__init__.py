@@ -1,8 +1,12 @@
+from __future__ import annotations
+
 from app.db.models import (
+    EMBEDDING_DIMENSIONS,
     Base,
     Clinic,
     ContentPlan,
     Job,
+    JobStatus,
     LLMUsage,
     Notification,
     PlanItem,
@@ -14,6 +18,8 @@ from app.db.models import (
     SourceDocument,
 )
 from app.db.repositories import (
+    ALLOWED_POST_TRANSITIONS,
+    PREVIEW_OR_PUBLISH_ELIGIBLE_STATUSES,
     ClinicRepository,
     ContentPlanRepository,
     InvalidPostStatusTransitionError,
@@ -25,10 +31,20 @@ from app.db.repositories import (
     PostVersionRepository,
     PublishLogRepository,
     SourceRepository,
+    SystemJobRepository,
+    SystemSourceRepository,
 )
-from app.db.session import create_db_engine, create_session_factory, get_database_url, get_session
+from app.db.session import (
+    create_db_engine,
+    create_session_factory,
+    get_database_url,
+    get_session,
+)
 
 __all__ = [
+    "ALLOWED_POST_TRANSITIONS",
+    "EMBEDDING_DIMENSIONS",
+    "PREVIEW_OR_PUBLISH_ELIGIBLE_STATUSES",
     "Base",
     "Clinic",
     "ClinicRepository",
@@ -37,6 +53,7 @@ __all__ = [
     "InvalidPostStatusTransitionError",
     "Job",
     "JobRepository",
+    "JobStatus",
     "LLMUsage",
     "LLMUsageRepository",
     "Notification",
@@ -53,6 +70,8 @@ __all__ = [
     "SourceChunk",
     "SourceDocument",
     "SourceRepository",
+    "SystemJobRepository",
+    "SystemSourceRepository",
     "create_db_engine",
     "create_session_factory",
     "get_database_url",

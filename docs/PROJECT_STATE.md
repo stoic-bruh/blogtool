@@ -1,8 +1,10 @@
 # PROJECT_STATE
 
 ## Built So Far
-- Task 1 (Project skeleton) completed and verified: `uv run pytest` passes and `app.main:app` serves `GET /health` (`{"status": "ok"}`).
-- Task 2 (Database and tenant isolation) completed and verified: Alembic initial migration (`0001_initial_schema`) applies and rolls back cleanly with PostgreSQL + `pgvector`, and tenant-scoped repositories enforce `clinic_id` isolation, input validation, and Section 5 post lifecycle rules.
+- **Task 1 (Project skeleton):** Completed and verified. `uv run pytest` passes and `app.main:app` serves `GET /health` (`{"status": "ok"}`).
+- **Task 2 (Database and tenant isolation):** Completed and verified. Alembic initial migration (`0001_initial_schema`) applies and rolls back cleanly with PostgreSQL + `pgvector`, and tenant-scoped repositories enforce `clinic_id` isolation, input validation, and Section 5 post lifecycle rules.
+- **Task 3 (Job runner):** Completed and verified. Added `JobStatus`, `idempotency_key` deduplication on `JobRepository.enqueue`, `SystemJobRepository` for `clinic_id IS NULL` jobs, `JobRegistry`, and `JobRunner` with `FOR UPDATE SKIP LOCKED` concurrency, capped exponential backoff retries, error recording, and clinic-scoped job loading.
+- **Verification Status:** `14 passed` in `pytest` (including 9 new tests in `tests/test_job_runner.py`), plus `ruff check`, `ruff format --check`, and strict `mypy` all pass.
 
 ## File Tree
 ```text
@@ -54,6 +56,7 @@
 │   ├── __init__.py
 │   ├── conftest.py
 │   ├── test_health.py
+│   ├── test_job_runner.py
 │   ├── test_migrations.py
 │   └── test_tenant_isolation.py
 ├── uv.lock
@@ -62,81 +65,59 @@
 ├── whatsapp/
 │   └── __init__.py
 └── workers/
-    └── __init__.py
+    ├── __init__.py
+    ├── registry.py
+    └── runner.py
 ```
 
 ## Public Interfaces & Signatures
-- `app/main.py`
-  - `class HealthResponse(BaseModel)` (`status: str`)
-  - `def health() -> HealthResponse`
-  - `def create_app() -> FastAPI`
-  - `app: FastAPI`
-- `app/db/session.py`
-  - `def get_database_url() -> str`
-  - `def create_db_engine(database_url: str | None = None) -> Engine`
-  - `def create_session_factory(engine: Engine | None = None) -> sessionmaker[Session]`
-  - `def get_session(session_factory: sessionmaker[Session]) -> Generator[Session, None, None]`
-- `app/db/models.py`
-  - `EMBEDDING_DIMENSIONS = 1536`
-  - `class PostStatus(StrEnum)` (`PLANNED`, `DRAFTING`, `DRAFTED`, `CHECKING`, `HELD_FOR_REVIEW`, `APPROVED`, `SCHEDULED`, `PREVIEW_SENT`, `ON_HOLD`, `PUBLISHING`, `PUBLISHED`, `FAILED`)
-  - `class Base(DeclarativeBase)`
-  - `class Clinic(Base)`, `SourceDocument(Base)`, `SourceChunk(Base)`, `ContentPlan(Base)`, `PlanItem(Base)`, `Post(Base)`, `PostVersion(Base)`, `Job(Base)`, `Notification(Base)`, `PublishLog(Base)`, `LLMUsage(Base)`
-- `app/db/repositories.py`
-  - `ALLOWED_POST_TRANSITIONS: dict[PostStatus, frozenset[PostStatus]]`
-  - `PREVIEW_OR_PUBLISH_ELIGIBLE_STATUSES: frozenset[PostStatus]`
-  - `class InvalidPostStatusTransitionError(ValueError)`
-  - `class ClinicRepository`: `create(...) -> Clinic`, `get_by_id(clinic_id: uuid.UUID) -> Clinic | None`, `set_paused(clinic_id: uuid.UUID, *, paused: bool) -> Clinic | None`
-  - `class SystemSourceRepository`: `create_shared_document(...) -> SourceDocument`
-  - `class SourceRepository`: `create_document(clinic_id: uuid.UUID, ...) -> SourceDocument`, `list_approved_documents(clinic_id: uuid.UUID) -> list[SourceDocument]`, `add_chunk(clinic_id: uuid.UUID, ...) -> SourceChunk`, `list_chunks_for_document(clinic_id: uuid.UUID, document_id: uuid.UUID) -> list[SourceChunk]`
-  - `class ContentPlanRepository`: `create(clinic_id: uuid.UUID, ...) -> ContentPlan`, `get_by_id(clinic_id: uuid.UUID, plan_id: uuid.UUID) -> ContentPlan | None`, `list_for_clinic(clinic_id: uuid.UUID) -> list[ContentPlan]`
-  - `class PlanItemRepository`: `create(clinic_id: uuid.UUID, ...) -> PlanItem`, `get_by_id(clinic_id: uuid.UUID, item_id: uuid.UUID) -> PlanItem | None`, `list_for_plan(clinic_id: uuid.UUID, content_plan_id: uuid.UUID) -> list[PlanItem]`
-  - `class PostRepository`: `create(clinic_id: uuid.UUID, ...) -> Post`, `get_by_id(clinic_id: uuid.UUID, post_id: uuid.UUID) -> Post | None`, `list_for_clinic(clinic_id: uuid.UUID) -> list[Post]`, `transition_status(clinic_id: uuid.UUID, post_id: uuid.UUID, new_status: PostStatus) -> Post`, `assert_can_preview_or_publish(clinic_id: uuid.UUID, post_id: uuid.UUID, *, action: str) -> Post`
-  - `class PostVersionRepository`: `create_snapshot(clinic_id: uuid.UUID, ...) -> PostVersion`, `list_for_post(clinic_id: uuid.UUID, post_id: uuid.UUID) -> list[PostVersion]`
-  - `class JobRepository`: `enqueue(clinic_id: uuid.UUID, ...) -> Job`, `list_for_clinic(clinic_id: uuid.UUID) -> list[Job]`, `get_by_id_for_clinic(clinic_id: uuid.UUID, job_id: uuid.UUID) -> Job | None`
-  - `class NotificationRepository`: `create(clinic_id: uuid.UUID, ...) -> Notification`, `list_for_clinic(clinic_id: uuid.UUID) -> list[Notification]`
-  - `class PublishLogRepository`: `create(clinic_id: uuid.UUID, ...) -> PublishLog`, `list_for_clinic(clinic_id: uuid.UUID) -> list[PublishLog]`
-  - `class LLMUsageRepository`: `record(clinic_id: uuid.UUID, ...) -> LLMUsage`, `list_for_clinic(clinic_id: uuid.UUID) -> list[LLMUsage]`
-- `app/db/__init__.py`
-  - Re-exports session helpers, ORM models, `PostStatus`, `InvalidPostStatusTransitionError`, and all repository classes.
-- `app/__init__.py`, `workers/__init__.py`, `llm/__init__.py`, `sources/__init__.py`, `planning/__init__.py`, `drafting/__init__.py`, `verify/__init__.py`, `publish/__init__.py`, `whatsapp/__init__.py`
-  - Empty package initializers (no public functions yet).
-- `tests/conftest.py`, `tests/test_health.py`, `tests/test_migrations.py`, `tests/test_tenant_isolation.py`
+- `app/main.py`:
+  - `HealthResponse`, `health()`, `create_app()`, `app`
+- `app/db/session.py`:
+  - `get_database_url()`, `create_db_engine()`, `create_session_factory()`, `get_session()`
+- `app/db/models.py`:
+  - Constants & Enums: `EMBEDDING_DIMENSIONS = 1536`, `PostStatus(StrEnum)`, `JobStatus(StrEnum)` (`QUEUED`, `RUNNING`, `COMPLETED`, `FAILED`)
+  - ORM Models: `Base`, `Clinic`, `SourceDocument`, `SourceChunk`, `ContentPlan`, `PlanItem`, `Post`, `PostVersion`, `Job`, `Notification`, `PublishLog`, `LLMUsage`
+- `app/db/repositories.py`:
+  - Lifecycle & Errors: `ALLOWED_POST_TRANSITIONS`, `PREVIEW_OR_PUBLISH_ELIGIBLE_STATUSES`, `InvalidPostStatusTransitionError`
+  - Repositories: `ClinicRepository`, `SystemSourceRepository`, `SourceRepository`, `ContentPlanRepository`, `PlanItemRepository`, `PostRepository`, `PostVersionRepository`, `JobRepository` (including `enqueue(...)` with `idempotency_key` deduplication), `SystemJobRepository` (`enqueue(...) -> Job`, `get_by_id(job_id: uuid.UUID) -> Job | None`), `NotificationRepository`, `PublishLogRepository`, `LLMUsageRepository`
+- `app/db/__init__.py`:
+  - Re-exports session helpers, ORM models, `PostStatus`, `JobStatus`, `InvalidPostStatusTransitionError`, and all repository classes (including `SystemJobRepository`).
+- `workers/registry.py`:
+  - Types & Errors: `JobHandler = Callable[[Session, Job], None]`, `JobHandlerRegistrationError(ValueError)`, `JobHandlerNotFoundError(LookupError)`
+  - `JobRegistry`: `register`, `handler`, `lookup`, `get`, `registered_types`
+- `workers/runner.py`:
+  - Functions: `calculate_backoff_seconds(attempt, *, base_delay_seconds, max_backoff_seconds) -> float`
+  - Config & Results: `WorkerConfig` (`max_attempts=3`, `base_delay_seconds=60.0`, `max_backoff_seconds=3600.0`, `poll_interval_seconds=1.0`), `JobExecutionResult`
+  - `JobRunner`: `run_once() -> JobExecutionResult | None`, `run_forever(*, stop_event=None, max_jobs=None) -> list[JobExecutionResult]`
+- `workers/__init__.py`:
+  - Re-exports `JobExecutionResult`, `JobHandler`, `JobHandlerNotFoundError`, `JobHandlerRegistrationError`, `JobRegistry`, `JobRunner`, `WorkerConfig`, `calculate_backoff_seconds`.
 
 ## Environment Variables
-Application & DB environment variables (with `.env.example` / compose / script defaults where configured):
-- `APP_ENV` (`development`)
-- `APP_HOST` (`127.0.0.1`)
-- `APP_PORT` (`8000`)
-- `LOG_LEVEL` (`INFO`)
-- `POSTGRES_USER` (`clinic_blog`)
-- `POSTGRES_PASSWORD` (`change_me`)
-- `POSTGRES_DB` (`clinic_blog`)
-- `POSTGRES_HOST` (`localhost`)
-- `POSTGRES_PORT` (`5432`)
-- `DATABASE_URL` (required at runtime for `app.db.session.get_database_url()` and `alembic/env.py`; no hardcoded fallback in `app/db/session.py`)
+- **App / Database:** `APP_ENV`, `APP_HOST`, `APP_PORT`, `LOG_LEVEL`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, `POSTGRES_HOST`, `POSTGRES_PORT`, `DATABASE_URL`
+- **Test-Only:** `TEST_DATABASE_URL`, `CI`, `ALLOW_DB_SKIP`
 
-Test-only environment variables (`tests/conftest.py`):
-- `TEST_DATABASE_URL` (optional fallback if `DATABASE_URL` is unset when running DB tests)
-- `CI` (when set, DB connection failures raise rather than skip)
-- `ALLOW_DB_SKIP` (`1` outside CI allows skipping DB tests if Postgres is unreachable, with password redacted)
-
-## Database Tables & Migrations So Far
-- Migrations:
-  - `alembic/versions/0001_initial_schema.py` (`0001_initial_schema`, head): enables `vector` extension and creates/drops all 11 tables, indexes, unique constraints, and check constraints.
-- Tables:
-  - `clinics`, `source_documents`, `source_chunks` (`Vector(1536)`), `content_plans` (`UNIQUE (clinic_id, month)`), `plan_items`, `posts` (explicit article fields, claims, scorecard, `public_url`, Section 5 status `CheckConstraint`, partial unique index `uq_posts_clinic_slug_non_empty` on `(clinic_id, slug)` where `slug <> ''`), `post_versions` (`UNIQUE (post_id, version)`), `jobs` (partial unique indexes `uq_jobs_clinic_idempotency_key` and `uq_jobs_system_idempotency_key`), `notifications`, `publish_logs`, `llm_usage`.
+## Database Tables & Migrations
+- `0001_initial_schema`: 11 tables (`clinics`, `source_documents`, `source_chunks`, `content_plans`, `plan_items`, `posts`, `post_versions`, `jobs`, `notifications`, `publish_logs`, `llm_usage`) using PostgreSQL + `pgvector` (`1536`-dimension embeddings). No new migrations were required for Task 3 (`jobs` already stores status, attempts, scheduling, `last_error`, `clinic_id`, and `idempotency_key`).
 
 ## Decisions Made
-- Runtime & tooling: Python 3.12 managed via `uv` using a flat multi-root layout (no `[build-system]` in `pyproject.toml`), `ruff` for linting/formatting, and `mypy` in `strict = true` mode.
-- Database & queue architecture: PostgreSQL 16 with `pgvector` (`Vector(1536)`), SQLAlchemy 2.x + `psycopg` (v3) + Alembic, and a Postgres-backed job queue (no Redis). `get_database_url()` requires `DATABASE_URL` with no hardcoded fallback URL.
-- Multi-tenancy & security: Every tenant repository query/write checks `clinic_id` and verifies cross-table ownership (`PlanItem`, `Post`, `SourceDocument`) before writing. Shared (`clinic_id IS NULL`) source documents are created via `SystemSourceRepository` and read-scoped by niche in `SourceRepository`, while tenant `SourceRepository` writes only target clinic-owned documents. `bridge_secret_encrypted` is stored opaquely in Task 2.
-- Input & workflow validation: `ClinicRepository` validates `website` (`http`/`https`) and `bridge_url` (`https`), `ContentPlanRepository` validates `YYYY-MM` months, `PostRepository` validates kebab-case slugs, enforces Section 5 status transitions under `.with_for_update()`, and blocks preview/publish when `on_hold` or prior to `approved`.
+- **PostgreSQL + `pgvector` as primary data and vector store:** Managed through SQLAlchemy and Alembic (`0001_initial_schema`) with `1536`-dimension embeddings on `source_chunks`.
+- **Repository-enforced tenant isolation:** All tenant-owned entities require explicit `clinic_id` scoping in their repositories; system-level operations (`clinic_id IS NULL`) are isolated into dedicated `SystemSourceRepository` and `SystemJobRepository` classes to prevent accidental cross-tenant access.
+- **Explicit post state machine:** Post status changes are validated against `ALLOWED_POST_TRANSITIONS` and `PREVIEW_OR_PUBLISH_ELIGIBLE_STATUSES`, raising `InvalidPostStatusTransitionError` on invalid transitions.
+- **Postgres-backed job queue (`FOR UPDATE SKIP LOCKED`):** Implemented directly on the `jobs` table rather than introducing an external broker, ensuring safe multi-worker claiming and single-execution guarantees.
+- **Idempotent enqueueing and capped exponential backoff:** Both `JobRepository.enqueue` and `SystemJobRepository.enqueue` deduplicate jobs via `idempotency_key` (`pg_insert ... on_conflict_do_nothing` / `IntegrityError` handling). `JobRunner` retries transient errors using `calculate_backoff_seconds` up to `WorkerConfig.max_attempts` (default `3`), records `last_error`, transitions exhausted or unregistered job types to `JobStatus.FAILED`, and loads jobs within clinic scope.
 
 ## Known Issues
-- None in passing test, lint (`ruff`), or strict type-check (`mypy`) runs after Task 2 fixes.
-- Note: `scripts/migrate.ps1` has `$ErrorActionPreference = "Stop"`, which causes PowerShell to throw a `NativeCommandError` when Alembic writes `INFO` logs to `stderr`; running `uv run alembic upgrade head` directly works cleanly.
+- `scripts/migrate.ps1` has `$ErrorActionPreference = "Stop"`, which causes PowerShell to throw a `NativeCommandError` when Alembic writes `INFO` logs to `stderr`; running `uv run alembic upgrade head` directly works cleanly.
 
-## Anything Still Unfinished
-- Worker queue claiming/locking/retry mechanics (Postgres `FOR UPDATE SKIP LOCKED` / backoff helpers) and system-level job scheduling helpers.
-- Encryption/decryption helper for `clinics.bridge_secret_encrypted` (deferred to Task 5 / Task 17).
-- Model configuration in `config/models.yaml`, prompt templates in `prompts/`, topic planning (`planning/`), source ingestion/chunking/embeddings (`sources/`), drafting & fact-checking (`drafting/`, `verify/`, `llm/`), WhatsApp preview/hold flow (`whatsapp/`), PHP bridge & live verification (`publish/`, `verify/`, `bridge/`), and FastAPI application endpoints/routes (`app/`).
+## Still Unfinished
+- **Domain & pipeline packages (currently empty scaffolds):**
+  - `sources/`: Document ingestion, text chunking, and embedding generation for clinic and system sources.
+  - `llm/`: LLM provider client wrapper, structured generation, and `llm_usage` token/cost logging.
+  - `prompts/` and `config/`: Prompt templates and clinic/application configuration assets.
+  - `planning/`: Content plan (`content_plans`) and topic/item (`plan_items`) generation jobs.
+  - `drafting/`: Post drafting and `post_versions` creation workflows.
+  - `verify/`: Pre-preview and pre-publish verification/guardrail checks.
+  - `publish/`: Channel publishing adapters and `publish_logs` persistence.
+  - `whatsapp/` and `bridge/`: WhatsApp messaging integration, approval notifications (`notifications`), and external bridge services.
+- **Application & worker entrypoints:** FastAPI endpoints beyond `GET /health` and background worker process startup wiring in runtime scripts / `docker-compose.yml`.

@@ -7,13 +7,15 @@ from decimal import Decimal
 from typing import Any
 from urllib.parse import urlparse
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, or_, select, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from app.db.models import (
     Clinic,
     ContentPlan,
     Job,
+    JobStatus,
     LLMUsage,
     Notification,
     PlanItem,
@@ -82,6 +84,12 @@ def _validate_http_url(url: str, *, require_https: bool = False) -> str:
     if parsed.scheme.lower() not in allowed_schemes or not parsed.netloc:
         raise ValueError(f"Invalid URL scheme or host: {url!r}")
     return url
+
+
+def _validate_non_empty(value: str, *, field_name: str) -> str:
+    if not value.strip():
+        raise ValueError(f"{field_name} must be a non-empty string.")
+    return value
 
 
 class InvalidPostStatusTransitionError(ValueError):
@@ -549,18 +557,57 @@ class JobRepository:
         run_at: datetime | None = None,
         idempotency_key: str | None = None,
     ) -> Job:
-        job = Job(
-            clinic_id=clinic_id,
-            type=job_type,
-            payload=dict(payload),
-            run_at=run_at if run_at is not None else datetime.now(UTC),
-            status="queued",
-            attempts=0,
-            idempotency_key=idempotency_key,
-        )
-        self._session.add(job)
+        validated_type = _validate_non_empty(job_type, field_name="job_type")
+        scheduled_at = run_at if run_at is not None else datetime.now(UTC)
+
+        if idempotency_key is None:
+            job = Job(
+                clinic_id=clinic_id,
+                type=validated_type,
+                payload=dict(payload),
+                run_at=scheduled_at,
+                status=JobStatus.QUEUED.value,
+                attempts=0,
+                idempotency_key=None,
+            )
+            self._session.add(job)
+            self._session.flush()
+            return job
+
+        validated_key = _validate_non_empty(idempotency_key, field_name="idempotency_key")
         self._session.flush()
-        return job
+        insert_stmt = (
+            pg_insert(Job)
+            .values(
+                id=uuid.uuid4(),
+                clinic_id=clinic_id,
+                type=validated_type,
+                payload=dict(payload),
+                run_at=scheduled_at,
+                status=JobStatus.QUEUED.value,
+                attempts=0,
+                idempotency_key=validated_key,
+            )
+            .on_conflict_do_nothing(
+                index_elements=[Job.clinic_id, Job.idempotency_key],
+                index_where=text("clinic_id IS NOT NULL AND idempotency_key IS NOT NULL"),
+            )
+        )
+        self._session.execute(insert_stmt)
+
+        select_stmt = select(Job).where(
+            and_(
+                Job.clinic_id == clinic_id,
+                Job.idempotency_key == validated_key,
+            )
+        )
+        existing_job = self._session.scalars(select_stmt).first()
+        if existing_job is None:
+            raise RuntimeError(
+                f"Failed to enqueue or fetch job for clinic {clinic_id} "
+                f"with idempotency_key {validated_key!r}."
+            )
+        return existing_job
 
     def list_for_clinic(self, clinic_id: uuid.UUID) -> list[Job]:
         stmt = select(Job).where(Job.clinic_id == clinic_id).order_by(Job.created_at.desc())
@@ -568,6 +615,76 @@ class JobRepository:
 
     def get_by_id_for_clinic(self, clinic_id: uuid.UUID, job_id: uuid.UUID) -> Job | None:
         stmt = select(Job).where(and_(Job.id == job_id, Job.clinic_id == clinic_id))
+        return self._session.scalars(stmt).first()
+
+
+class SystemJobRepository:
+    """System-level repository for jobs without a clinic_id."""
+
+    def __init__(self, session: Session) -> None:
+        self._session = session
+
+    def enqueue(
+        self,
+        *,
+        job_type: str,
+        payload: dict[str, Any],
+        run_at: datetime | None = None,
+        idempotency_key: str | None = None,
+    ) -> Job:
+        validated_type = _validate_non_empty(job_type, field_name="job_type")
+        scheduled_at = run_at if run_at is not None else datetime.now(UTC)
+
+        if idempotency_key is None:
+            job = Job(
+                clinic_id=None,
+                type=validated_type,
+                payload=dict(payload),
+                run_at=scheduled_at,
+                status=JobStatus.QUEUED.value,
+                attempts=0,
+                idempotency_key=None,
+            )
+            self._session.add(job)
+            self._session.flush()
+            return job
+
+        validated_key = _validate_non_empty(idempotency_key, field_name="idempotency_key")
+        self._session.flush()
+        insert_stmt = (
+            pg_insert(Job)
+            .values(
+                id=uuid.uuid4(),
+                clinic_id=None,
+                type=validated_type,
+                payload=dict(payload),
+                run_at=scheduled_at,
+                status=JobStatus.QUEUED.value,
+                attempts=0,
+                idempotency_key=validated_key,
+            )
+            .on_conflict_do_nothing(
+                index_elements=[Job.idempotency_key],
+                index_where=text("clinic_id IS NULL AND idempotency_key IS NOT NULL"),
+            )
+        )
+        self._session.execute(insert_stmt)
+
+        select_stmt = select(Job).where(
+            and_(
+                Job.clinic_id.is_(None),
+                Job.idempotency_key == validated_key,
+            )
+        )
+        existing_job = self._session.scalars(select_stmt).first()
+        if existing_job is None:
+            raise RuntimeError(
+                f"Failed to enqueue or fetch system job with idempotency_key {validated_key!r}."
+            )
+        return existing_job
+
+    def get_by_id(self, job_id: uuid.UUID) -> Job | None:
+        stmt = select(Job).where(and_(Job.id == job_id, Job.clinic_id.is_(None)))
         return self._session.scalars(stmt).first()
 
 

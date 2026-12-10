@@ -1,0 +1,22 @@
+Task Restatement
+1. Build a Postgres-backed job worker in `workers/` that claims due jobs with `FOR UPDATE SKIP LOCKED` so concurrent workers never execute the same job twice.
+2. Dispatch each claimed job to a handler registered for its `type`, exposing its payload and `clinic_id` cleanly.
+3. On handler failure, record `last_error`, increment `attempts`, and reschedule `run_at` with exponential backoff until reaching the maximum attempt limit, at which point the job transitions to `failed`.
+4. Ensure `idempotency_key` prevents duplicate jobs (scoped per `clinic_id`, and globally for system jobs where `clinic_id` is `NULL`).
+5. Write real Postgres integration tests first proving exactly-once execution across two concurrent workers, idempotency deduplication, and retry-to-failed lifecycle behaviour.
+
+Files to Create or Change
+- tests/test_job_runner.py (Create)
+- workers/registry.py (Create)
+- workers/runner.py (Create)
+- workers/__init__.py (Change)
+- app/db/repositories.py (Change if needed)
+- app/db/models.py, app/db/__init__.py (Change only if adding JobStatus enum)
+
+Questions
+1. Existing files needed: app/db/models.py, app/db/repositories.py, app/db/session.py, tests/conftest.py, pyproject.toml, and jobs table section of alembic/versions/0001_initial_schema.py.
+2. Job status values: queued, running, completed, failed?
+3. Idempotency conflict behaviour: return existing Job idempotently or raise?
+4. Retry & backoff policy: defaults for max_attempts, base backoff, cap, unregistered type behaviour?
+5. Locking lifecycle & stale locks: short claim tx -> run handler -> follow-up tx? Include stale-lock recovery or leave out?
+6. Handler interface & system jobs: sync (session, job) -> None? System-job enqueue method?

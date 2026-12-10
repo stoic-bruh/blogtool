@@ -44,6 +44,15 @@ class PostStatus(StrEnum):
     FAILED = "failed"
 
 
+class JobStatus(StrEnum):
+    """Postgres-backed job queue lifecycle states."""
+
+    QUEUED = "queued"
+    RUNNING = "running"
+    COMPLETED = "completed"
+    FAILED = "failed"
+
+
 class Base(DeclarativeBase):
     """Base declarative class for all persistence models."""
 
@@ -292,7 +301,7 @@ class Job(Base):
     run_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
-    status: Mapped[str] = mapped_column(String(32), nullable=False, default="queued")
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default=JobStatus.QUEUED.value)
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     locked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
