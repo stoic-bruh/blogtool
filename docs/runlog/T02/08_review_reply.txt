@@ -1,0 +1,48 @@
+High
+Cross-tenant foreign key injection in PostRepository.create
+Location: app/db/repositories.py — PostRepository.create
+Issue: plan_item_id is stored directly on Post without verifying that the referenced PlanItem belongs to clinic_id. A caller scoped to Clinic A can link a post to Clinic B's plan_item_id.
+Fix: When plan_item_id is not None, query PlanItem filtered by and_(PlanItem.id == plan_item_id, PlanItem.clinic_id == clinic_id) and raise LookupError if not found (matching PlanItemRepository.create and PostVersionRepository.create_snapshot).
+
+Cross-tenant foreign key injection in NotificationRepository.create
+Location: app/db/repositories.py — NotificationRepository.create
+Issue: post_id is stored directly on Notification without verifying that the referenced Post belongs to clinic_id. Clinic A can attach Clinic B's post_id to a notification.
+Fix: When post_id is not None, verify Post exists for (Post.id == post_id, Post.clinic_id == clinic_id) before inserting; raise LookupError otherwise.
+
+Cross-tenant data poisoning on shared SourceDocument records
+Location: app/db/repositories.py — SourceRepository.create_document and SourceRepository.add_chunk
+Issue:
+- create_document defaults to clinic_specific=False (setting clinic_id=None) and accepts an arbitrary niche override. A tenant-scoped call can create a shared global document visible to all clinics in any niche.
+- add_chunk allows a tenant-scoped caller (clinic_id) to append chunks and embeddings to a shared global document (SourceDocument.clinic_id.is_(None)), letting one clinic poison retrieval data for other clinics in the same niche.
+Fix: Restrict SourceRepository.create_document and SourceRepository.add_chunk to clinic-owned documents (SourceDocument.clinic_id == clinic_id), and move creation/mutation of shared (clinic_id=None) niche documents to a separate admin-only repository or explicitly privileged code path.
+
+Database credentials leaked in test skip message (and errors swallowed)
+Location: tests/conftest.py — db_engine fixture
+Issue: pytest.skip(f"Postgres unavailable at {db_url}: {exc}") logs the raw db_url, which includes the database password in plain text. Additionally, catching broad Exception and calling pytest.skip silently masks connection, auth, or configuration failures in CI.
+Fix: Strip credentials from the URL (e.g., via sqlalchemy.engine.make_url(db_url).render_as_string(hide_password=True)) before formatting any message, and fail instead of skipping when running in CI (or gate skipping behind an explicit opt-in flag).
+
+Medium
+Global idempotency_key unique constraint causes cross-tenant collisions
+Location: alembic/versions/0001_initial_schema.py (jobs table), app/db/models.py (Job), app/db/repositories.py (JobRepository.enqueue)
+Issue: uq_jobs_idempotency_key is unique across the entire jobs table rather than scoped per clinic_id. One clinic's idempotency key can block another clinic from enqueuing a job with the same key. Also, JobRepository.enqueue accepts clinic_id: uuid.UUID | None, weakening the requirement that every tenant repository method requires a non-null clinic_id.
+Fix: Scope the unique constraint to (clinic_id, idempotency_key) (with a partial unique index for system jobs where clinic_id IS NULL), and separate system job enqueuing from tenant-scoped JobRepository.enqueue(clinic_id: uuid.UUID, ...).
+
+Hardcoded fallback database credentials
+Location: app/db/session.py — DEFAULT_DATABASE_URL and get_database_url
+Issue: get_database_url() silently falls back to "postgresql+psycopg://clinic_blog:change_me@localhost:5432/clinic_blog" if DATABASE_URL is unset, unlike alembic/env.py which fails fast.
+Fix: Remove DEFAULT_DATABASE_URL and raise RuntimeError when DATABASE_URL is not set.
+
+Missing input validation on slugs and formatted identifiers
+Location: app/db/repositories.py — PostRepository.create, ContentPlanRepository.create, ClinicRepository.create
+Issue: slug is accepted without format/character validation (risking path traversal or invalid URLs downstream), month is not validated against YYYY-MM, and bridge_url/website are not validated as safe HTTP(S) URLs.
+Fix: Validate slug against a strict regex (e.g., ^[a-z0-9]+(?:-[a-z0-9]+)*$ when non-empty), validate month as YYYY-MM, and validate URL schemes (https://) before persisting.
+
+Incomplete tenant-isolation test assertions
+Location: tests/test_tenant_isolation.py — test_query_for_clinic_a_never_returns_clinic_b_rows
+Issue: Several cross-tenant read and write paths are not asserted: PlanItemRepository.get_by_id(a_id, item_b.id), PlanItemRepository.list_for_plan(a_id, plan_b.id), JobRepository.get_by_id_for_clinic(a_id, job_b.id), and cross-tenant write rejections (add_chunk, create_snapshot, PublishLogRepository.create, PostRepository.create with Clinic B's IDs). For NotificationRepository, PublishLogRepository, and LLMUsageRepository, the test only checks len(...) == 1 rather than verifying the returned row belongs to a_id.
+Fix: Add explicit assertions verifying None / [] / LookupError when Clinic A passes Clinic B's IDs to every repository method, and assert row.clinic_id == a_id (or exact IDs) on all list results.
+
+Low
+Leaked SQLAlchemy engine per test in db_session fixture (tests/conftest.py): pass db_engine to create_session_factory(db_engine).
+No row-level lock on post status transitions (app/db/repositories.py — PostRepository.transition_status): use .with_for_update().
+No uniqueness constraint on (clinic_id, slug) for posts (alembic/versions/0001_initial_schema.py, app/db/models.py): partial unique index on (clinic_id, slug) where slug <> ''.

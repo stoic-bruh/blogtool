@@ -1,0 +1,691 @@
+from __future__ import annotations
+
+import re
+import uuid
+from datetime import UTC, datetime
+from decimal import Decimal
+from typing import Any
+from urllib.parse import urlparse
+
+from sqlalchemy import and_, or_, select
+from sqlalchemy.orm import Session
+
+from app.db.models import (
+    Clinic,
+    ContentPlan,
+    Job,
+    LLMUsage,
+    Notification,
+    PlanItem,
+    Post,
+    PostStatus,
+    PostVersion,
+    PublishLog,
+    SourceChunk,
+    SourceDocument,
+)
+
+ALLOWED_POST_TRANSITIONS: dict[PostStatus, frozenset[PostStatus]] = {
+    PostStatus.PLANNED: frozenset({PostStatus.DRAFTING, PostStatus.FAILED}),
+    PostStatus.DRAFTING: frozenset({PostStatus.DRAFTED, PostStatus.FAILED}),
+    PostStatus.DRAFTED: frozenset({PostStatus.CHECKING, PostStatus.FAILED}),
+    PostStatus.CHECKING: frozenset(
+        {PostStatus.HELD_FOR_REVIEW, PostStatus.APPROVED, PostStatus.FAILED}
+    ),
+    PostStatus.HELD_FOR_REVIEW: frozenset({PostStatus.APPROVED, PostStatus.FAILED}),
+    PostStatus.APPROVED: frozenset(
+        {PostStatus.SCHEDULED, PostStatus.PREVIEW_SENT, PostStatus.FAILED}
+    ),
+    PostStatus.SCHEDULED: frozenset(
+        {PostStatus.PREVIEW_SENT, PostStatus.ON_HOLD, PostStatus.FAILED}
+    ),
+    PostStatus.PREVIEW_SENT: frozenset(
+        {PostStatus.ON_HOLD, PostStatus.PUBLISHING, PostStatus.FAILED}
+    ),
+    PostStatus.ON_HOLD: frozenset(
+        {PostStatus.APPROVED, PostStatus.SCHEDULED, PostStatus.PUBLISHING}
+    ),
+    PostStatus.PUBLISHING: frozenset({PostStatus.PUBLISHED, PostStatus.FAILED}),
+    PostStatus.PUBLISHED: frozenset(),
+    PostStatus.FAILED: frozenset({PostStatus.DRAFTING, PostStatus.CHECKING, PostStatus.APPROVED}),
+}
+
+PREVIEW_OR_PUBLISH_ELIGIBLE_STATUSES: frozenset[PostStatus] = frozenset(
+    {
+        PostStatus.APPROVED,
+        PostStatus.SCHEDULED,
+        PostStatus.PREVIEW_SENT,
+        PostStatus.PUBLISHING,
+        PostStatus.PUBLISHED,
+    }
+)
+
+_SLUG_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+_MONTH_PATTERN = re.compile(r"^\d{4}-(?:0[1-9]|1[0-2])$")
+
+
+def _validate_slug(slug: str) -> str:
+    if slug and not _SLUG_PATTERN.match(slug):
+        raise ValueError(f"Invalid slug format: {slug!r}")
+    return slug
+
+
+def _validate_month(month: str) -> str:
+    if not _MONTH_PATTERN.match(month):
+        raise ValueError(f"Invalid month format (expected YYYY-MM): {month!r}")
+    return month
+
+
+def _validate_http_url(url: str, *, require_https: bool = False) -> str:
+    parsed = urlparse(url)
+    allowed_schemes = ("https",) if require_https else ("http", "https")
+    if parsed.scheme.lower() not in allowed_schemes or not parsed.netloc:
+        raise ValueError(f"Invalid URL scheme or host: {url!r}")
+    return url
+
+
+class InvalidPostStatusTransitionError(ValueError):
+    """Raised when a post state transition violates Section 5 rules."""
+
+
+class ClinicRepository:
+    """Tenant-scoped repository for clinics."""
+
+    def __init__(self, session: Session) -> None:
+        self._session = session
+
+    def create(
+        self,
+        *,
+        name: str,
+        website: str,
+        niche: str,
+        timezone: str,
+        whatsapp_number: str,
+        bridge_url: str,
+        bridge_secret_encrypted: str,
+        whatsapp_consent: bool = False,
+        whatsapp_consent_at: datetime | None = None,
+        paused: bool = False,
+        profile: dict[str, Any] | None = None,
+    ) -> Clinic:
+        validated_website = _validate_http_url(website, require_https=False)
+        validated_bridge_url = _validate_http_url(bridge_url, require_https=True)
+        clinic = Clinic(
+            name=name,
+            website=validated_website,
+            niche=niche,
+            timezone=timezone,
+            paused=paused,
+            whatsapp_number=whatsapp_number,
+            whatsapp_consent=whatsapp_consent,
+            whatsapp_consent_at=whatsapp_consent_at,
+            bridge_url=validated_bridge_url,
+            bridge_secret_encrypted=bridge_secret_encrypted,
+            profile=dict(profile) if profile is not None else {},
+        )
+        self._session.add(clinic)
+        self._session.flush()
+        return clinic
+
+    def get_by_id(self, clinic_id: uuid.UUID) -> Clinic | None:
+        stmt = select(Clinic).where(Clinic.id == clinic_id)
+        return self._session.scalars(stmt).first()
+
+    def set_paused(self, clinic_id: uuid.UUID, *, paused: bool) -> Clinic | None:
+        clinic = self.get_by_id(clinic_id)
+        if clinic is None:
+            return None
+        clinic.paused = paused
+        self._session.flush()
+        return clinic
+
+
+class SystemSourceRepository:
+    """System/admin repository for shared niche-level source documents."""
+
+    def __init__(self, session: Session) -> None:
+        self._session = session
+
+    def create_shared_document(
+        self,
+        *,
+        niche: str,
+        url: str,
+        title: str,
+        publisher: str,
+        license_note: str,
+        added_by: str,
+        approved: bool = False,
+    ) -> SourceDocument:
+        validated_url = _validate_http_url(url, require_https=False)
+        doc = SourceDocument(
+            clinic_id=None,
+            niche=niche,
+            url=validated_url,
+            title=title,
+            publisher=publisher,
+            license_note=license_note,
+            approved=approved,
+            added_by=added_by,
+        )
+        self._session.add(doc)
+        self._session.flush()
+        return doc
+
+
+class SourceRepository:
+    """Tenant-scoped access to clinic source documents, shared niche docs, and chunks."""
+
+    def __init__(self, session: Session) -> None:
+        self._session = session
+
+    def _require_clinic(self, clinic_id: uuid.UUID) -> Clinic:
+        clinic = self._session.scalars(select(Clinic).where(Clinic.id == clinic_id)).first()
+        if clinic is None:
+            raise LookupError(f"Clinic not found: {clinic_id}")
+        return clinic
+
+    def create_document(
+        self,
+        clinic_id: uuid.UUID,
+        *,
+        url: str,
+        title: str,
+        publisher: str,
+        license_note: str,
+        added_by: str,
+        approved: bool = False,
+    ) -> SourceDocument:
+        clinic = self._require_clinic(clinic_id)
+        validated_url = _validate_http_url(url, require_https=False)
+        doc = SourceDocument(
+            clinic_id=clinic_id,
+            niche=clinic.niche,
+            url=validated_url,
+            title=title,
+            publisher=publisher,
+            license_note=license_note,
+            approved=approved,
+            added_by=added_by,
+        )
+        self._session.add(doc)
+        self._session.flush()
+        return doc
+
+    def list_approved_documents(self, clinic_id: uuid.UUID) -> list[SourceDocument]:
+        clinic = self._require_clinic(clinic_id)
+        scope_filter = or_(
+            and_(SourceDocument.clinic_id.is_(None), SourceDocument.niche == clinic.niche),
+            SourceDocument.clinic_id == clinic_id,
+        )
+        stmt = (
+            select(SourceDocument)
+            .where(and_(scope_filter, SourceDocument.approved.is_(True)))
+            .order_by(SourceDocument.created_at.asc())
+        )
+        return list(self._session.scalars(stmt).all())
+
+    def add_chunk(
+        self,
+        clinic_id: uuid.UUID,
+        *,
+        document_id: uuid.UUID,
+        chunk_index: int,
+        text: str,
+        embedding: list[float] | None = None,
+    ) -> SourceChunk:
+        self._require_clinic(clinic_id)
+        doc_stmt = select(SourceDocument).where(
+            and_(
+                SourceDocument.id == document_id,
+                SourceDocument.clinic_id == clinic_id,
+            )
+        )
+        doc = self._session.scalars(doc_stmt).first()
+        if doc is None:
+            raise LookupError(
+                f"Clinic source document {document_id} not found for clinic {clinic_id}"
+            )
+
+        chunk = SourceChunk(
+            document_id=document_id,
+            chunk_index=chunk_index,
+            text=text,
+            embedding=embedding,
+        )
+        self._session.add(chunk)
+        self._session.flush()
+        return chunk
+
+    def list_chunks_for_document(
+        self, clinic_id: uuid.UUID, document_id: uuid.UUID
+    ) -> list[SourceChunk]:
+        clinic = self._require_clinic(clinic_id)
+        stmt = (
+            select(SourceChunk)
+            .join(SourceDocument, SourceChunk.document_id == SourceDocument.id)
+            .where(
+                and_(
+                    SourceChunk.document_id == document_id,
+                    or_(
+                        and_(
+                            SourceDocument.clinic_id.is_(None),
+                            SourceDocument.niche == clinic.niche,
+                        ),
+                        SourceDocument.clinic_id == clinic_id,
+                    ),
+                )
+            )
+            .order_by(SourceChunk.chunk_index.asc())
+        )
+        return list(self._session.scalars(stmt).all())
+
+
+class ContentPlanRepository:
+    """Tenant-scoped repository for monthly content plans."""
+
+    def __init__(self, session: Session) -> None:
+        self._session = session
+
+    def create(
+        self,
+        clinic_id: uuid.UUID,
+        *,
+        month: str,
+        status: str = "draft",
+    ) -> ContentPlan:
+        validated_month = _validate_month(month)
+        plan = ContentPlan(clinic_id=clinic_id, month=validated_month, status=status)
+        self._session.add(plan)
+        self._session.flush()
+        return plan
+
+    def get_by_id(self, clinic_id: uuid.UUID, plan_id: uuid.UUID) -> ContentPlan | None:
+        stmt = select(ContentPlan).where(
+            and_(ContentPlan.id == plan_id, ContentPlan.clinic_id == clinic_id)
+        )
+        return self._session.scalars(stmt).first()
+
+    def list_for_clinic(self, clinic_id: uuid.UUID) -> list[ContentPlan]:
+        stmt = (
+            select(ContentPlan)
+            .where(ContentPlan.clinic_id == clinic_id)
+            .order_by(ContentPlan.month.desc())
+        )
+        return list(self._session.scalars(stmt).all())
+
+
+class PlanItemRepository:
+    """Tenant-scoped repository for content plan items."""
+
+    def __init__(self, session: Session) -> None:
+        self._session = session
+
+    def create(
+        self,
+        clinic_id: uuid.UUID,
+        *,
+        content_plan_id: uuid.UUID,
+        topic: str,
+        primary_keyword: str,
+        secondary_keywords: list[str] | None = None,
+        intent: str = "informational",
+        reasoning: str = "",
+        planned_slot: datetime | None = None,
+        status: str = "planned",
+    ) -> PlanItem:
+        plan = self._session.scalars(
+            select(ContentPlan).where(
+                and_(ContentPlan.id == content_plan_id, ContentPlan.clinic_id == clinic_id)
+            )
+        ).first()
+        if plan is None:
+            raise LookupError(f"Content plan {content_plan_id} not found for clinic {clinic_id}")
+
+        item = PlanItem(
+            content_plan_id=content_plan_id,
+            clinic_id=clinic_id,
+            topic=topic,
+            primary_keyword=primary_keyword,
+            secondary_keywords=list(secondary_keywords) if secondary_keywords is not None else [],
+            intent=intent,
+            reasoning=reasoning,
+            planned_slot=planned_slot,
+            status=status,
+        )
+        self._session.add(item)
+        self._session.flush()
+        return item
+
+    def get_by_id(self, clinic_id: uuid.UUID, item_id: uuid.UUID) -> PlanItem | None:
+        stmt = select(PlanItem).where(and_(PlanItem.id == item_id, PlanItem.clinic_id == clinic_id))
+        return self._session.scalars(stmt).first()
+
+    def list_for_plan(self, clinic_id: uuid.UUID, content_plan_id: uuid.UUID) -> list[PlanItem]:
+        stmt = (
+            select(PlanItem)
+            .where(
+                and_(
+                    PlanItem.clinic_id == clinic_id,
+                    PlanItem.content_plan_id == content_plan_id,
+                )
+            )
+            .order_by(PlanItem.created_at.asc())
+        )
+        return list(self._session.scalars(stmt).all())
+
+
+class PostRepository:
+    """Tenant-scoped repository for posts and Section 5 status transitions."""
+
+    def __init__(self, session: Session) -> None:
+        self._session = session
+
+    def create(
+        self,
+        clinic_id: uuid.UUID,
+        *,
+        plan_item_id: uuid.UUID | None = None,
+        title: str = "",
+        slug: str = "",
+        meta_description: str = "",
+        h1: str = "",
+        summary: str = "",
+        sections: list[dict[str, Any]] | None = None,
+        faqs: list[dict[str, Any]] | None = None,
+        internal_links: list[dict[str, Any]] | None = None,
+        cta: dict[str, Any] | None = None,
+        claims: list[dict[str, Any]] | None = None,
+        scorecard: dict[str, Any] | None = None,
+        public_url: str | None = None,
+        status: PostStatus = PostStatus.PLANNED,
+    ) -> Post:
+        validated_slug = _validate_slug(slug)
+        if plan_item_id is not None:
+            plan_item = self._session.scalars(
+                select(PlanItem).where(
+                    and_(PlanItem.id == plan_item_id, PlanItem.clinic_id == clinic_id)
+                )
+            ).first()
+            if plan_item is None:
+                raise LookupError(f"Plan item {plan_item_id} not found for clinic {clinic_id}")
+
+        post = Post(
+            clinic_id=clinic_id,
+            plan_item_id=plan_item_id,
+            status=status.value,
+            version=1,
+            title=title,
+            slug=validated_slug,
+            meta_description=meta_description,
+            h1=h1,
+            summary=summary,
+            sections=list(sections) if sections is not None else [],
+            faqs=list(faqs) if faqs is not None else [],
+            internal_links=list(internal_links) if internal_links is not None else [],
+            cta=dict(cta) if cta is not None else {},
+            claims=list(claims) if claims is not None else [],
+            scorecard=dict(scorecard) if scorecard is not None else {},
+            public_url=public_url,
+        )
+        self._session.add(post)
+        self._session.flush()
+        return post
+
+    def get_by_id(self, clinic_id: uuid.UUID, post_id: uuid.UUID) -> Post | None:
+        stmt = select(Post).where(and_(Post.id == post_id, Post.clinic_id == clinic_id))
+        return self._session.scalars(stmt).first()
+
+    def list_for_clinic(self, clinic_id: uuid.UUID) -> list[Post]:
+        stmt = select(Post).where(Post.clinic_id == clinic_id).order_by(Post.created_at.desc())
+        return list(self._session.scalars(stmt).all())
+
+    def transition_status(
+        self,
+        clinic_id: uuid.UUID,
+        post_id: uuid.UUID,
+        new_status: PostStatus,
+    ) -> Post:
+        stmt = (
+            select(Post)
+            .where(and_(Post.id == post_id, Post.clinic_id == clinic_id))
+            .with_for_update()
+        )
+        post = self._session.scalars(stmt).first()
+        if post is None:
+            raise LookupError(f"Post {post_id} not found for clinic {clinic_id}")
+
+        current = PostStatus(post.status)
+        if current == new_status:
+            return post
+
+        allowed = ALLOWED_POST_TRANSITIONS.get(current, frozenset())
+        if new_status not in allowed:
+            raise InvalidPostStatusTransitionError(
+                f"Cannot transition post {post_id} from '{current.value}' to '{new_status.value}'."
+            )
+
+        post.status = new_status.value
+        self._session.flush()
+        return post
+
+    def assert_can_preview_or_publish(
+        self,
+        clinic_id: uuid.UUID,
+        post_id: uuid.UUID,
+        *,
+        action: str,
+    ) -> Post:
+        post = self.get_by_id(clinic_id, post_id)
+        if post is None:
+            raise LookupError(f"Post {post_id} not found for clinic {clinic_id}")
+
+        current = PostStatus(post.status)
+        if current == PostStatus.ON_HOLD:
+            raise InvalidPostStatusTransitionError(
+                f"Post {post_id} is on_hold and cannot {action} until an admin releases it."
+            )
+        if current not in PREVIEW_OR_PUBLISH_ELIGIBLE_STATUSES:
+            raise InvalidPostStatusTransitionError(
+                f"Post {post_id} in status '{current.value}' is not eligible to {action}."
+            )
+        return post
+
+
+class PostVersionRepository:
+    """Tenant-scoped repository for post version snapshots."""
+
+    def __init__(self, session: Session) -> None:
+        self._session = session
+
+    def create_snapshot(
+        self,
+        clinic_id: uuid.UUID,
+        *,
+        post_id: uuid.UUID,
+        version: int,
+        snapshot: dict[str, Any],
+        reason: str,
+    ) -> PostVersion:
+        post = self._session.scalars(
+            select(Post).where(and_(Post.id == post_id, Post.clinic_id == clinic_id))
+        ).first()
+        if post is None:
+            raise LookupError(f"Post {post_id} not found for clinic {clinic_id}")
+
+        entry = PostVersion(
+            clinic_id=clinic_id,
+            post_id=post_id,
+            version=version,
+            snapshot=dict(snapshot),
+            reason=reason,
+        )
+        self._session.add(entry)
+        self._session.flush()
+        return entry
+
+    def list_for_post(self, clinic_id: uuid.UUID, post_id: uuid.UUID) -> list[PostVersion]:
+        stmt = (
+            select(PostVersion)
+            .where(and_(PostVersion.clinic_id == clinic_id, PostVersion.post_id == post_id))
+            .order_by(PostVersion.version.asc())
+        )
+        return list(self._session.scalars(stmt).all())
+
+
+class JobRepository:
+    """Tenant-scoped repository for clinic jobs in the Postgres queue."""
+
+    def __init__(self, session: Session) -> None:
+        self._session = session
+
+    def enqueue(
+        self,
+        clinic_id: uuid.UUID,
+        *,
+        job_type: str,
+        payload: dict[str, Any],
+        run_at: datetime | None = None,
+        idempotency_key: str | None = None,
+    ) -> Job:
+        job = Job(
+            clinic_id=clinic_id,
+            type=job_type,
+            payload=dict(payload),
+            run_at=run_at if run_at is not None else datetime.now(UTC),
+            status="queued",
+            attempts=0,
+            idempotency_key=idempotency_key,
+        )
+        self._session.add(job)
+        self._session.flush()
+        return job
+
+    def list_for_clinic(self, clinic_id: uuid.UUID) -> list[Job]:
+        stmt = select(Job).where(Job.clinic_id == clinic_id).order_by(Job.created_at.desc())
+        return list(self._session.scalars(stmt).all())
+
+    def get_by_id_for_clinic(self, clinic_id: uuid.UUID, job_id: uuid.UUID) -> Job | None:
+        stmt = select(Job).where(and_(Job.id == job_id, Job.clinic_id == clinic_id))
+        return self._session.scalars(stmt).first()
+
+
+class NotificationRepository:
+    """Tenant-scoped repository for outbound notifications."""
+
+    def __init__(self, session: Session) -> None:
+        self._session = session
+
+    def create(
+        self,
+        clinic_id: uuid.UUID,
+        *,
+        post_id: uuid.UUID | None,
+        notification_type: str,
+        status: str = "queued",
+        provider_message_id: str | None = None,
+    ) -> Notification:
+        if post_id is not None:
+            post = self._session.scalars(
+                select(Post).where(and_(Post.id == post_id, Post.clinic_id == clinic_id))
+            ).first()
+            if post is None:
+                raise LookupError(f"Post {post_id} not found for clinic {clinic_id}")
+
+        notif = Notification(
+            clinic_id=clinic_id,
+            post_id=post_id,
+            type=notification_type,
+            status=status,
+            provider_message_id=provider_message_id,
+        )
+        self._session.add(notif)
+        self._session.flush()
+        return notif
+
+    def list_for_clinic(self, clinic_id: uuid.UUID) -> list[Notification]:
+        stmt = (
+            select(Notification)
+            .where(Notification.clinic_id == clinic_id)
+            .order_by(Notification.created_at.desc())
+        )
+        return list(self._session.scalars(stmt).all())
+
+
+class PublishLogRepository:
+    """Tenant-scoped repository for publish and verification logs."""
+
+    def __init__(self, session: Session) -> None:
+        self._session = session
+
+    def create(
+        self,
+        clinic_id: uuid.UUID,
+        *,
+        post_id: uuid.UUID,
+        action: str,
+        result: str,
+        detail: dict[str, Any] | None = None,
+    ) -> PublishLog:
+        post = self._session.scalars(
+            select(Post).where(and_(Post.id == post_id, Post.clinic_id == clinic_id))
+        ).first()
+        if post is None:
+            raise LookupError(f"Post {post_id} not found for clinic {clinic_id}")
+
+        log = PublishLog(
+            clinic_id=clinic_id,
+            post_id=post_id,
+            action=action,
+            result=result,
+            detail=dict(detail) if detail is not None else {},
+        )
+        self._session.add(log)
+        self._session.flush()
+        return log
+
+    def list_for_clinic(self, clinic_id: uuid.UUID) -> list[PublishLog]:
+        stmt = (
+            select(PublishLog)
+            .where(PublishLog.clinic_id == clinic_id)
+            .order_by(PublishLog.created_at.desc())
+        )
+        return list(self._session.scalars(stmt).all())
+
+
+class LLMUsageRepository:
+    """Tenant-scoped repository for LLM usage and cost records."""
+
+    def __init__(self, session: Session) -> None:
+        self._session = session
+
+    def record(
+        self,
+        clinic_id: uuid.UUID,
+        *,
+        task: str,
+        model: str,
+        input_tokens: int,
+        output_tokens: int,
+        cost: Decimal | str | int,
+    ) -> LLMUsage:
+        usage = LLMUsage(
+            clinic_id=clinic_id,
+            task=task,
+            model=model,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cost=Decimal(str(cost)),
+        )
+        self._session.add(usage)
+        self._session.flush()
+        return usage
+
+    def list_for_clinic(self, clinic_id: uuid.UUID) -> list[LLMUsage]:
+        stmt = (
+            select(LLMUsage)
+            .where(LLMUsage.clinic_id == clinic_id)
+            .order_by(LLMUsage.created_at.desc())
+        )
+        return list(self._session.scalars(stmt).all())

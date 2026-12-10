@@ -1,0 +1,496 @@
+﻿=== uv run ruff check . ===
+I001 [*] Import block is un-sorted or un-formatted
+  --> alembic\env.py:1:1
+   |
+ 1 | / from __future__ import annotations
+ 2 | |
+ 3 | | import os
+ 4 | | from logging.config import fileConfig
+ 5 | |
+ 6 | | from alembic import context
+ 7 | | from sqlalchemy import engine_from_config, pool
+ 8 | |
+ 9 | | from app.db.models import Base
+   | |______________________________^
+10 |
+11 |   config = context.config
+   |
+help: Organize imports
+  |
+5 |
+  - from alembic import context
+6 | from sqlalchemy import engine_from_config, pool
+7 |
+8 + from alembic import context
+9 | from app.db.models import Base
+  |
+
+I001 [*] Import block is un-sorted or un-formatted
+  --> alembic\versions\0001_initial_schema.py:8:1
+   |
+ 7 |   """
+ 8 | / from __future__ import annotations
+ 9 | |
+10 | | from collections.abc import Sequence
+11 | |
+12 | | import sqlalchemy as sa
+13 | | from alembic import op
+14 | | from pgvector.sqlalchemy import Vector
+15 | | from sqlalchemy.dialects import postgresql
+   | |__________________________________________^
+16 |
+17 |   revision: str = "0001_initial_schema"
+   |
+help: Organize imports
+   |
+12 | import sqlalchemy as sa
+   - from alembic import op
+13 | from pgvector.sqlalchemy import Vector
+14 | from sqlalchemy.dialects import postgresql
+15 |
+16 + from alembic import op
+17 +
+18 | revision: str = "0001_initial_schema"
+   |
+
+E501 Line too long (101 > 100)
+  --> alembic\versions\0001_initial_schema.py:97:101
+   |
+95 |         ),
+96 |     )
+97 |     op.create_index("ix_source_documents_clinic_id", "source_documents", ["clinic_id"], unique=False)
+   |                                                                                                     ^
+98 |     op.create_index("ix_source_documents_niche", "source_documents", ["niche"], unique=False)
+   |
+
+E501 Line too long (101 > 100)
+   --> alembic\versions\0001_initial_schema.py:131:101
+    |
+129 |         ),
+130 |         sa.Column("month", sa.String(length=7), nullable=False),
+131 |         sa.Column("status", sa.String(length=32), nullable=False, server_default=sa.text("'draft'")),
+    |                                                                                                     ^
+132 |         sa.Column(
+133 |             "created_at",
+    |
+
+E501 Line too long (101 > 100)
+   --> alembic\versions\0001_initial_schema.py:194:101
+    |
+192 |     )
+193 |     op.create_index("ix_plan_items_clinic_id", "plan_items", ["clinic_id"], unique=False)
+194 |     op.create_index("ix_plan_items_content_plan_id", "plan_items", ["content_plan_id"], unique=False)
+    |                                                                                                     ^
+195 |
+196 |     op.create_table(
+    |
+
+E501 Line too long (103 > 100)
+   --> alembic\versions\0001_initial_schema.py:211:101
+    |
+209 |             nullable=True,
+210 |         ),
+211 |         sa.Column("status", sa.String(length=32), nullable=False, server_default=sa.text("'planned'")),
+    |                                                                                                     ^^^
+212 |         sa.Column("version", sa.Integer(), nullable=False, server_default=sa.text("1")),
+213 |         sa.Column("title", sa.String(length=512), nullable=False, server_default=sa.text("''")),
+    |
+
+E501 Line too long (102 > 100)
+   --> alembic\versions\0001_initial_schema.py:341:101
+    |
+339 |             server_default=sa.text("now()"),
+340 |         ),
+341 |         sa.Column("status", sa.String(length=32), nullable=False, server_default=sa.text("'queued'")),
+    |                                                                                                     ^^
+342 |         sa.Column("attempts", sa.Integer(), nullable=False, server_default=sa.text("0")),
+343 |         sa.Column("last_error", sa.Text(), nullable=True),
+    |
+
+E501 Line too long (102 > 100)
+   --> alembic\versions\0001_initial_schema.py:379:101
+    |
+377 |         ),
+378 |         sa.Column("type", sa.String(length=64), nullable=False),
+379 |         sa.Column("status", sa.String(length=32), nullable=False, server_default=sa.text("'queued'")),
+    |                                                                                                     ^^
+380 |         sa.Column("provider_message_id", sa.String(length=255), nullable=True),
+381 |         sa.Column(
+    |
+
+E501 Line too long (102 > 100)
+   --> app\db\models.py:118:101
+    |
+116 |     chunk_index: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+117 |     text: Mapped[str] = mapped_column(Text, nullable=False)
+118 |     embedding: Mapped[list[float] | None] = mapped_column(Vector(EMBEDDING_DIMENSIONS), nullable=True)
+    |                                                                                                     ^^
+119 |     created_at: Mapped[datetime] = mapped_column(
+120 |         DateTime(timezone=True), nullable=False, server_default=func.now()
+    |
+
+E501 Line too long (101 > 100)
+   --> app\db\models.py:203:101
+    |
+201 |         UUID(as_uuid=True), ForeignKey("plan_items.id", ondelete="SET NULL"), nullable=True
+202 |     )
+203 |     status: Mapped[str] = mapped_column(String(32), nullable=False, default=PostStatus.PLANNED.value)
+    |                                                                                                     ^
+204 |     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+205 |     title: Mapped[str] = mapped_column(String(512), nullable=False, default="")
+    |
+
+E501 Line too long (101 > 100)
+   --> app\db\models.py:212:101
+    |
+210 |     sections: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False, default=list)
+211 |     faqs: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False, default=list)
+212 |     internal_links: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False, default=list)
+    |                                                                                                     ^
+213 |     cta: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+214 |     claims: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False, default=list)
+    |
+
+E501 Line too long (103 > 100)
+  --> app\db\repositories.py:34:101
+   |
+32 |     ),
+33 |     PostStatus.HELD_FOR_REVIEW: frozenset({PostStatus.APPROVED, PostStatus.FAILED}),
+34 |     PostStatus.APPROVED: frozenset({PostStatus.SCHEDULED, PostStatus.PREVIEW_SENT, PostStatus.FAILED}),
+   |                                                                                                     ^^^
+35 |     PostStatus.SCHEDULED: frozenset({PostStatus.PREVIEW_SENT, PostStatus.ON_HOLD, PostStatus.FAILED}),
+36 |     PostStatus.PREVIEW_SENT: frozenset({PostStatus.ON_HOLD, PostStatus.PUBLISHING, PostStatus.FAILED}),
+   |
+
+E501 Line too long (102 > 100)
+  --> app\db\repositories.py:35:101
+   |
+33 |     PostStatus.HELD_FOR_REVIEW: frozenset({PostStatus.APPROVED, PostStatus.FAILED}),
+34 |     PostStatus.APPROVED: frozenset({PostStatus.SCHEDULED, PostStatus.PREVIEW_SENT, PostStatus.FAILED}),
+35 |     PostStatus.SCHEDULED: frozenset({PostStatus.PREVIEW_SENT, PostStatus.ON_HOLD, PostStatus.FAILED}),
+   |                                                                                                     ^^
+36 |     PostStatus.PREVIEW_SENT: frozenset({PostStatus.ON_HOLD, PostStatus.PUBLISHING, PostStatus.FAILED}),
+37 |     PostStatus.ON_HOLD: frozenset({PostStatus.APPROVED, PostStatus.SCHEDULED, PostStatus.PUBLISHING}),
+   |
+
+E501 Line too long (103 > 100)
+  --> app\db\repositories.py:36:101
+   |
+34 |     PostStatus.APPROVED: frozenset({PostStatus.SCHEDULED, PostStatus.PREVIEW_SENT, PostStatus.FAILED}),
+35 |     PostStatus.SCHEDULED: frozenset({PostStatus.PREVIEW_SENT, PostStatus.ON_HOLD, PostStatus.FAILED}),
+36 |     PostStatus.PREVIEW_SENT: frozenset({PostStatus.ON_HOLD, PostStatus.PUBLISHING, PostStatus.FAILED}),
+   |                                                                                                     ^^^
+37 |     PostStatus.ON_HOLD: frozenset({PostStatus.APPROVED, PostStatus.SCHEDULED, PostStatus.PUBLISHING}),
+38 |     PostStatus.PUBLISHING: frozenset({PostStatus.PUBLISHED, PostStatus.FAILED}),
+   |
+
+E501 Line too long (102 > 100)
+  --> app\db\repositories.py:37:101
+   |
+35 |     PostStatus.SCHEDULED: frozenset({PostStatus.PREVIEW_SENT, PostStatus.ON_HOLD, PostStatus.FAILED}),
+36 |     PostStatus.PREVIEW_SENT: frozenset({PostStatus.ON_HOLD, PostStatus.PUBLISHING, PostStatus.FAILED}),
+37 |     PostStatus.ON_HOLD: frozenset({PostStatus.APPROVED, PostStatus.SCHEDULED, PostStatus.PUBLISHING}),
+   |                                                                                                     ^^
+38 |     PostStatus.PUBLISHING: frozenset({PostStatus.PUBLISHED, PostStatus.FAILED}),
+39 |     PostStatus.PUBLISHED: frozenset(),
+   |
+
+E501 Line too long (101 > 100)
+   --> app\db\repositories.py:184:101
+    |
+182 |         doc = self._session.scalars(doc_stmt).first()
+183 |         if doc is None:
+184 |             raise LookupError(f"Source document {document_id} not accessible for clinic {clinic_id}")
+    |                                                                                                     ^
+185 |
+186 |         chunk = SourceChunk(
+    |
+
+F401 [*] `tests.conftest.db_engine` imported but unused
+  --> tests\test_migrations.py:9:46
+   |
+ 7 | from sqlalchemy import inspect, text
+ 8 |
+ 9 | from tests.conftest import ALEMBIC_INI_PATH, db_engine, migration_env
+   |                                              ^^^^^^^^^
+10 |
+11 | EXPECTED_TABLES = {
+   |
+help: Remove unused import
+   |
+8  |
+   - from tests.conftest import ALEMBIC_INI_PATH, db_engine, migration_env
+9  + from tests.conftest import ALEMBIC_INI_PATH
+10 |
+   |
+
+F401 [*] `tests.conftest.migration_env` imported but unused
+  --> tests\test_migrations.py:9:57
+   |
+ 7 | from sqlalchemy import inspect, text
+ 8 |
+ 9 | from tests.conftest import ALEMBIC_INI_PATH, db_engine, migration_env
+   |                                                         ^^^^^^^^^^^^^
+10 |
+11 | EXPECTED_TABLES = {
+   |
+help: Remove unused import
+   |
+8  |
+   - from tests.conftest import ALEMBIC_INI_PATH, db_engine, migration_env
+9  + from tests.conftest import ALEMBIC_INI_PATH
+10 |
+   |
+
+F811 Redefinition of unused `db_engine` from line 9
+  --> tests\test_migrations.py:39:5
+   |
+37 | @pytest.mark.usefixtures("db_engine")
+38 | def test_migrations_upgrade_downgrade_and_reupgrade(
+39 |     db_engine: object,
+   |     ^^^^^^^^^ `db_engine` redefined here
+40 |     migration_env: dict[str, str],
+41 | ) -> None:
+   |
+  ::: tests\test_migrations.py:9:46
+   |
+ 7 | from sqlalchemy import inspect, text
+ 8 |
+ 9 | from tests.conftest import ALEMBIC_INI_PATH, db_engine, migration_env
+   |                                              --------- previous definition of `db_engine` here
+10 |
+11 | EXPECTED_TABLES = {
+   |
+help: Remove definition: `db_engine`
+
+F811 Redefinition of unused `migration_env` from line 9
+  --> tests\test_migrations.py:40:5
+   |
+38 | def test_migrations_upgrade_downgrade_and_reupgrade(
+39 |     db_engine: object,
+40 |     migration_env: dict[str, str],
+   |     ^^^^^^^^^^^^^ `migration_env` redefined here
+41 | ) -> None:
+42 |     """Verify migrations apply cleanly, roll back to base, and re-apply to head."""
+   |
+  ::: tests\test_migrations.py:9:57
+   |
+ 7 | from sqlalchemy import inspect, text
+ 8 |
+ 9 | from tests.conftest import ALEMBIC_INI_PATH, db_engine, migration_env
+   |                                                         ------------- previous definition of `migration_env` here
+10 |
+11 | EXPECTED_TABLES = {
+   |
+help: Remove definition: `migration_env`
+
+UP017 [*] Use `datetime.UTC` alias
+  --> tests\test_tenant_isolation.py:36:64
+   |
+34 |         bridge_secret_encrypted="enc-secret-a",
+35 |         whatsapp_consent=True,
+36 |         whatsapp_consent_at=datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc),
+   |                                                                ^^^^^^^^^^^^
+37 |     )
+38 |     clinic_b = repo.create(
+   |
+help: Convert to `datetime.UTC` alias
+   |
+2  |
+   - from datetime import datetime, timezone
+3  + from datetime import datetime, timezone, UTC
+4  | from decimal import Decimal
+--------------------------------------------------------------------------------
+35 |         whatsapp_consent=True,
+   -         whatsapp_consent_at=datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc),
+36 +         whatsapp_consent_at=datetime(2026, 12, 1, 9, 0, tzinfo=UTC),
+37 |     )
+   |
+
+UP017 [*] Use `datetime.UTC` alias
+  --> tests\test_tenant_isolation.py:47:65
+   |
+45 |         bridge_secret_encrypted="enc-secret-b",
+46 |         whatsapp_consent=True,
+47 |         whatsapp_consent_at=datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc),
+   |                                                                 ^^^^^^^^^^^^
+48 |     )
+49 |     return clinic_a, clinic_b
+   |
+help: Convert to `datetime.UTC` alias
+   |
+2  |
+   - from datetime import datetime, timezone
+3  + from datetime import datetime, timezone, UTC
+4  | from decimal import Decimal
+--------------------------------------------------------------------------------
+46 |         whatsapp_consent=True,
+   -         whatsapp_consent_at=datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc),
+47 +         whatsapp_consent_at=datetime(2026, 12, 1, 10, 0, tzinfo=UTC),
+48 |     )
+   |
+
+E501 Line too long (104 > 100)
+   --> tests\test_tenant_isolation.py:140:101
+    |
+139 |     job_repo = JobRepository(db_session)
+140 |     job_a = job_repo.enqueue(clinic_id=a_id, job_type="draft_post", payload={"post_id": str(post_a.id)})
+    |                                                                                                     ^^^^
+141 |     job_repo.enqueue(clinic_id=b_id, job_type="draft_post", payload={"post_id": str(post_b.id)})
+    |
+
+Found 23 errors.
+[*] 6 fixable with `--fix`.
+
+EXIT: 1
+
+=== uv run ruff format --check . ===
+unformatted: File would be reformatted
+   --> alembic\versions\0001_initial_schema.py:8:1
+    |
+7   | """
+8   +
+9   | from __future__ import annotations
+--------------------------------------------------------------------------------
+97  |     )
+    -     op.create_index("ix_source_documents_clinic_id", "source_documents", ["clinic_id"], unique=False)
+98  +     op.create_index(
+99  +         "ix_source_documents_clinic_id", "source_documents", ["clinic_id"], unique=False
+100 +     )
+101 |     op.create_index("ix_source_documents_niche", "source_documents", ["niche"], unique=False)
+--------------------------------------------------------------------------------
+133 |         sa.Column("month", sa.String(length=7), nullable=False),
+    -         sa.Column("status", sa.String(length=32), nullable=False, server_default=sa.text("'draft'")),
+134 |         sa.Column(
+135 +             "status", sa.String(length=32), nullable=False, server_default=sa.text("'draft'")
+136 +         ),
+137 +         sa.Column(
+138 |             "created_at",
+--------------------------------------------------------------------------------
+198 |     op.create_index("ix_plan_items_clinic_id", "plan_items", ["clinic_id"], unique=False)
+    -     op.create_index("ix_plan_items_content_plan_id", "plan_items", ["content_plan_id"], unique=False)
+199 +     op.create_index(
+200 +         "ix_plan_items_content_plan_id", "plan_items", ["content_plan_id"], unique=False
+201 +     )
+202 |
+--------------------------------------------------------------------------------
+217 |         ),
+    -         sa.Column("status", sa.String(length=32), nullable=False, server_default=sa.text("'planned'")),
+218 +         sa.Column(
+219 +             "status", sa.String(length=32), nullable=False, server_default=sa.text("'planned'")
+220 +         ),
+221 |         sa.Column("version", sa.Integer(), nullable=False, server_default=sa.text("1")),
+--------------------------------------------------------------------------------
+349 |         ),
+    -         sa.Column("status", sa.String(length=32), nullable=False, server_default=sa.text("'queued'")),
+350 +         sa.Column(
+351 +             "status", sa.String(length=32), nullable=False, server_default=sa.text("'queued'")
+352 +         ),
+353 |         sa.Column("attempts", sa.Integer(), nullable=False, server_default=sa.text("0")),
+--------------------------------------------------------------------------------
+389 |         sa.Column("type", sa.String(length=64), nullable=False),
+    -         sa.Column("status", sa.String(length=32), nullable=False, server_default=sa.text("'queued'")),
+390 +         sa.Column(
+391 +             "status", sa.String(length=32), nullable=False, server_default=sa.text("'queued'")
+392 +         ),
+393 |         sa.Column("provider_message_id", sa.String(length=255), nullable=True),
+    |
+
+unformatted: File would be reformatted
+   --> app\db\models.py:118:59
+    |
+117 |     text: Mapped[str] = mapped_column(Text, nullable=False)
+    -     embedding: Mapped[list[float] | None] = mapped_column(Vector(EMBEDDING_DIMENSIONS), nullable=True)
+118 +     embedding: Mapped[list[float] | None] = mapped_column(
+119 +         Vector(EMBEDDING_DIMENSIONS), nullable=True
+120 +     )
+121 |     created_at: Mapped[datetime] = mapped_column(
+--------------------------------------------------------------------------------
+204 |     )
+    -     status: Mapped[str] = mapped_column(String(32), nullable=False, default=PostStatus.PLANNED.value)
+205 +     status: Mapped[str] = mapped_column(
+206 +         String(32), nullable=False, default=PostStatus.PLANNED.value
+207 +     )
+208 |     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+--------------------------------------------------------------------------------
+215 |     faqs: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False, default=list)
+    -     internal_links: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False, default=list)
+216 +     internal_links: Mapped[list[dict[str, Any]]] = mapped_column(
+217 +         JSONB, nullable=False, default=list
+218 +     )
+219 |     cta: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    |
+
+unformatted: File would be reformatted
+   --> app\db\repositories.py:34:36
+    |
+33  |     PostStatus.HELD_FOR_REVIEW: frozenset({PostStatus.APPROVED, PostStatus.FAILED}),
+    -     PostStatus.APPROVED: frozenset({PostStatus.SCHEDULED, PostStatus.PREVIEW_SENT, PostStatus.FAILED}),
+    -     PostStatus.SCHEDULED: frozenset({PostStatus.PREVIEW_SENT, PostStatus.ON_HOLD, PostStatus.FAILED}),
+    -     PostStatus.PREVIEW_SENT: frozenset({PostStatus.ON_HOLD, PostStatus.PUBLISHING, PostStatus.FAILED}),
+    -     PostStatus.ON_HOLD: frozenset({PostStatus.APPROVED, PostStatus.SCHEDULED, PostStatus.PUBLISHING}),
+34  +     PostStatus.APPROVED: frozenset(
+35  +         {PostStatus.SCHEDULED, PostStatus.PREVIEW_SENT, PostStatus.FAILED}
+36  +     ),
+37  +     PostStatus.SCHEDULED: frozenset(
+38  +         {PostStatus.PREVIEW_SENT, PostStatus.ON_HOLD, PostStatus.FAILED}
+39  +     ),
+40  +     PostStatus.PREVIEW_SENT: frozenset(
+41  +         {PostStatus.ON_HOLD, PostStatus.PUBLISHING, PostStatus.FAILED}
+42  +     ),
+43  +     PostStatus.ON_HOLD: frozenset(
+44  +         {PostStatus.APPROVED, PostStatus.SCHEDULED, PostStatus.PUBLISHING}
+45  +     ),
+46  |     PostStatus.PUBLISHING: frozenset({PostStatus.PUBLISHED, PostStatus.FAILED}),
+--------------------------------------------------------------------------------
+191 |         if doc is None:
+    -             raise LookupError(f"Source document {document_id} not accessible for clinic {clinic_id}")
+192 +             raise LookupError(
+193 +                 f"Source document {document_id} not accessible for clinic {clinic_id}"
+194 +             )
+195 |
+--------------------------------------------------------------------------------
+305 |     def get_by_id(self, clinic_id: uuid.UUID, item_id: uuid.UUID) -> PlanItem | None:
+    -         stmt = select(PlanItem).where(
+    -             and_(PlanItem.id == item_id, PlanItem.clinic_id == clinic_id)
+    -         )
+306 +         stmt = select(PlanItem).where(and_(PlanItem.id == item_id, PlanItem.clinic_id == clinic_id))
+307 |         return self._session.scalars(stmt).first()
+    |
+
+unformatted: File would be reformatted
+   --> tests\test_tenant_isolation.py:140:30
+    |
+139 |     job_repo = JobRepository(db_session)
+    -     job_a = job_repo.enqueue(clinic_id=a_id, job_type="draft_post", payload={"post_id": str(post_a.id)})
+140 +     job_a = job_repo.enqueue(
+141 +         clinic_id=a_id, job_type="draft_post", payload={"post_id": str(post_a.id)}
+142 +     )
+143 |     job_repo.enqueue(clinic_id=b_id, job_type="draft_post", payload={"post_id": str(post_b.id)})
+    |
+
+4 files would be reformatted, 44 files already formatted
+
+EXIT: 1
+
+=== uv run mypy ===
+tests\test_migrations.py:49: error: Unused "type: ignore" comment  [unused-ignore]
+tests\test_migrations.py:62: error: Unused "type: ignore" comment  [unused-ignore]
+Found 2 errors in 1 file (checked 19 source files)
+
+EXIT: 1
+
+=== docker info ===
+
+docker : failed to connect to the docker API at npipe:////./pipe/dockerDesktopLinuxEngine; check if the path is 
+correct and if the daemon is running: open //./pipe/dockerDesktopLinuxEngine: The system cannot find the file 
+specified.
+At line:19 char:10
++ $out += (docker info --format "{{.ServerVersion}}" 2>&1 | Out-String)
++          ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (failed to conne...file specified.:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+
+EXIT: 1
+

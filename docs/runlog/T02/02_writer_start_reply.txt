@@ -1,0 +1,43 @@
+Task Restatement
+Build the PostgreSQL + pgvector persistence layer and Alembic migration suite for all Section 4 tables (clinics, source_documents, source_chunks, content_plans, plan_items, posts, post_versions, jobs, notifications, publish_logs, llm_usage).
+Enforce Section 5 post lifecycle state rules (planned through published/failed, including held_for_review and on_hold publish guards) via database constraints and repository transition checks.
+Implement a strictly typed SQLAlchemy 2.x repository layer where every tenant query explicitly requires and filters by clinic_id.
+Write pytest integration tests first against real Postgres verifying clean alembic upgrade / downgrade cycles and proving a query for Clinic A can never return Clinic B's rows.
+Keep all code portable across Windows dev and Linux production (pathlib, env-driven DATABASE_URL, zero hardcoded secrets or model names) and update docs/PROJECT_STATE.md.
+
+Files to Create or Change
+Modify:
+- pyproject.toml — Add sqlalchemy, psycopg[binary], alembic, and pgvector dependencies (if not already present).
+- scripts/migrate.ps1 — Wire uv run alembic commands so migrations run cleanly on Windows PowerShell.
+- docs/PROJECT_STATE.md — Record the new tables, Alembic setup, app/db interfaces, and schema decisions.
+
+Create:
+- alembic.ini — Alembic configuration pointing to alembic/ and deferring DB URL lookup to env.py.
+- alembic/env.py — Migration runner reading DATABASE_URL from the environment and binding app.db.models.Base.metadata.
+- alembic/script.py.mako — Standard Alembic migration revision template.
+- alembic/versions/0001_initial_schema.py — Initial migration enabling the vector extension and creating/dropping all 11 tables, constraints, foreign keys, and indexes.
+- app/db/__init__.py — Public exports for session management, ORM models, enums, and repositories.
+- app/db/session.py — SQLAlchemy 2.x engine and SessionLocal factory configured from DATABASE_URL.
+- app/db/models.py — Typed ORM models and status enums for all 11 tables in Section 4.
+- app/db/repositories.py — Tenant-isolated repository layer requiring clinic_id on every query, plus post status transition guards.
+- tests/conftest.py — Real Postgres fixtures managing schema setup and per-test cleanup.
+- tests/test_migrations.py — Tests verifying upgrade head -> downgrade base -> upgrade head runs cleanly.
+- tests/test_tenant_isolation.py — Tests proving cross-tenant queries never leak Clinic B data to Clinic A, plus post status guard tests.
+
+Questions
+1. Tenant scoping on indirectly linked tables: Section 4 explicitly lists clinic_id on content_plans/plan_items, posts, notifications, and llm_usage, whereas post_versions and publish_logs list post_id, jobs lists payload, and source_documents/source_chunks list niche. Should we:
+   - Add a denormalized clinic_id column (FK + index) to post_versions, publish_logs, and jobs (nullable on jobs for non-tenant system jobs) so every tenant table enforces WHERE clinic_id = :clinic_id directly?
+   - Scope source_documents and source_chunks repository methods by taking clinic_id, looking up that clinic's niche (plus an optional nullable clinic_id on source_documents if a clinic uploads private documents)?
+2. pgvector embedding dimension: pgvector requires a fixed dimension on source_chunks.embedding (e.g., 1536 for OpenAI text-embedding-3-small, 768 or 3072 for Gemini embeddings). Which dimension should 0001_initial_schema.py declare?
+3. posts article columns & content_plans vs plan_items split:
+   - For posts ("all article fields"), should we define explicit columns (title, slug, meta_description, excerpt, body_markdown, body_html, faq JSONB) alongside claims (JSONB), scorecard (JSONB), and public_url?
+   - For content_plans and plan_items, should content_plans hold (id, clinic_id, month, status, created_at, updated_at) and plan_items hold (id, content_plan_id, clinic_id, topic, primary_keyword, secondary_keywords, intent, reasoning, planned_slot, status)?
+4. Encryption of clinics.bridge_secret: Should clinics store pre-encrypted ciphertext (bridge_secret_encrypted) with encryption/decryption handled via an environment key (e.g., BRIDGE_SECRET_ENCRYPTION_KEY), or should the repository layer accept and return opaque ciphertext bytes/strings without performing crypto itself?
+5. Current pyproject.toml and scripts/migrate.ps1: Please confirm whether we should add sqlalchemy>=2.0, psycopg[binary]>=3.1, alembic>=1.13, and pgvector>=0.3 to pyproject.toml, and share pyproject.toml / scripts/migrate.ps1 if they already contain custom flags or conventions.
+
+Assumptions
+- Primary keys & timestamps: All tables use UUID primary keys (uuid4 defaults) and timezone-aware UTC created_at / updated_at (TIMESTAMPTZ) columns; clinics.id is the clinic_id referenced across all tenant tables.
+- Post lifecycle states: posts.status is constrained to the 12 states in Section 5 (planned, drafting, drafted, checking, held_for_review, approved, scheduled, preview_sent, on_hold, publishing, published, failed). Repository methods enforce valid transitions and forbid previewing or publishing unless status is approved or later (and never when on_hold).
+- Clinic onboarding exception: Creating a new clinic (create_clinic) generates a new clinic_id; every subsequent read, list, update, or delete across clinics and all other repositories requires clinic_id: UUID and filters by it in SQL.
+- Synchronous SQLAlchemy + psycopg v3: Using synchronous SQLAlchemy 2.x with postgresql+psycopg://... (matching DATABASE_URL in .env.example) for straightforward Alembic integration and deterministic pytest runs.
+- Module layout: Placing DB modules under app/db/ (session.py, models.py, repositories.py) so they integrate immediately with the existing flat multi-root package setup and mypy --strict.

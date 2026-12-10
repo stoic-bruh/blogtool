@@ -1,0 +1,46 @@
+﻿=== uv run alembic upgrade head ===
+INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.
+INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.
+INFO  [alembic.runtime.migration] Will assume transactional DDL.
+INFO  [alembic.runtime.migration] Will assume transactional DDL.
+INFO  [alembic.runtime.migration] Running upgrade  -> 0001_initial_schema, Initial schema for clinic blog service.
+INFO  [alembic.runtime.migration] Running upgrade  -> 0001_initial_schema, Initial schema for clinic blog service.
+EXIT: 0
+
+=== uv run pytest -v ===
+============================= test session starts =============================
+platform win32 -- Python 3.12.16, pytest-8.4.2, pluggy-1.7.0 -- C:\Users\Sahil\Downloads\month\blogtool\.venv\Scripts\python.exe
+cachedir: .pytest_cache
+rootdir: C:\Users\Sahil\Downloads\month\blogtool
+configfile: pyproject.toml
+testpaths: tests
+plugins: anyio-4.16.0
+collecting ... collected 5 items
+
+tests/test_health.py::test_health_endpoint_returns_ok PASSED             [ 20%]
+tests/test_health.py::test_default_app_instance_serves_health PASSED     [ 40%]
+tests/test_migrations.py::test_migrations_upgrade_downgrade_and_reupgrade PASSED [ 60%]
+tests/test_tenant_isolation.py::test_query_for_clinic_a_never_returns_clinic_b_rows PASSED [ 80%]
+tests/test_tenant_isolation.py::test_post_status_flow_and_on_hold_blocks_publishing PASSED [100%]
+
+============================== warnings summary ===============================
+.venv\Lib\site-packages\fastapi\testclient.py:1
+  C:\Users\Sahil\Downloads\month\blogtool\.venv\Lib\site-packages\fastapi\testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+    from starlette.testclient import TestClient as TestClient  # noqa
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+======================== 5 passed, 1 warning in 22.33s ========================
+EXIT: 0
+
+=== uv run ruff check . ===
+All checks passed!
+EXIT: 0
+
+=== uv run ruff format --check . ===
+48 files already formatted
+EXIT: 0
+
+=== uv run mypy ===
+Success: no issues found in 19 source files
+EXIT: 0
+

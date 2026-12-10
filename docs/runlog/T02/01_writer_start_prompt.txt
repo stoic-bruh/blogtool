@@ -1,0 +1,139 @@
+You are a senior Python engineer. We are building one module of a larger system. You cannot run code: the operator copies your files into the project, runs the tests and pastes the real output back to you.
+
+PROJECT
+An autonomous blog service for health clinics. It plans monthly topics from search data, writes articles from approved source documents, fact-checks every claim with a second model, sends a WhatsApp preview 24 hours before publishing (reply HOLD to stop it), publishes to the clinic's website through a small PHP bridge, verifies the live page and sends the link on WhatsApp.
+Stack: Python 3.12, FastAPI, Pydantic, Postgres with pgvector, Alembic, Jinja, pytest, a Postgres-backed job queue. No Redis.
+
+RULES
+1. Do only the task below. No extra features, refactors or new dependencies without asking.
+2. Write tests from the task's "Done when" list first, then the code. Tests must assert real behaviour. Never mock the thing being tested.
+3. Never hardcode model names, secrets, keys or phone numbers. Models go in config/models.yaml, secrets in environment variables.
+4. Every query on tenant data includes clinic_id.
+5. Do not guess external APIs (OpenAI, Gemini, DataForSEO, Meta WhatsApp Cloud API). If you are not certain of a parameter or endpoint, stop and ask for the official docs.
+6. If the spec is ambiguous or seems wrong, ask before writing code.
+7. Keep functions small and typed. Handle errors explicitly; never swallow exceptions.
+
+CODE STANDARDS & ENVIRONMENT
+- Python 3.12, typed, small functions. Tests first, asserting real behaviour. Models in config/models.yaml, secrets in environment variables only. Every tenant query includes clinic_id. No guessing external APIs: official docs must be pasted by the human when needed.
+- Dev machine: Windows, PowerShell. Python 3.12 managed with uv. Docker Desktop for Postgres. Production will be Linux, so use pathlib, no Windows-only code, and no shell-specific scripts in the app itself.
+- DB stack decided in Task 1: SQLAlchemy 2.x + psycopg (v3) + Alembic + pgvector.
+
+OUTPUT FORMAT
+- Give every file in full, each in its own code block, with its path on its own line above it. No diffs, no "rest unchanged", no placeholders.
+- After the files, give the exact shell commands to run tests, lint and type checks.
+- End with the assumptions you made and anything you are unsure about.
+
+CURRENT STATE
+# PROJECT_STATE
+
+## Built So Far
+- Task 1 (Project skeleton) completed and verified: `uv run pytest` passes and `app.main:app` serves `GET /health` (`{"status": "ok"}`).
+
+## File Tree
+```text
+.
+├── .dockerignore
+├── .env.example
+├── .gitignore
+├── Dockerfile
+├── docs/PROJECT_STATE.md
+├── docker-compose.yml
+├── pyproject.toml
+├── uv.lock
+├── app/
+│   ├── __init__.py
+│   └── main.py
+├── bridge/
+│   └── .gitkeep
+├── config/
+│   └── .gitkeep
+├── drafting/
+│   └── __init__.py
+├── llm/
+│   └── __init__.py
+├── planning/
+│   └── __init__.py
+├── prompts/
+│   └── .gitkeep
+├── publish/
+│   └── __init__.py
+├── scripts/
+│   ├── e2e.ps1
+│   ├── migrate.ps1
+│   ├── run.ps1
+│   └── test.ps1
+├── sources/
+│   └── __init__.py
+├── tests/
+│   ├── __init__.py
+│   └── test_health.py
+├── verify/
+│   └── __init__.py
+├── whatsapp/
+│   └── __init__.py
+└── workers/
+    └── __init__.py
+```
+
+## Public Interfaces & Signatures
+- `app/main.py`
+  - `class HealthResponse(BaseModel)` (`status: str`)
+  - `def health() -> HealthResponse`
+  - `def create_app() -> FastAPI`
+  - `app: FastAPI`
+- `app/__init__.py`, `workers/__init__.py`, `llm/__init__.py`, `sources/__init__.py`, `planning/__init__.py`, `drafting/__init__.py`, `verify/__init__.py`, `publish/__init__.py`, `whatsapp/__init__.py`
+  - Empty package initializers (no public functions yet).
+- `tests/test_health.py`
+  - `def test_health_endpoint_returns_ok() -> None`
+  - `def test_default_app_instance_serves_health() -> None`
+
+## Environment Variables
+Defined in `.env.example` (with fallbacks in `docker-compose.yml` and `scripts/run.ps1`):
+- `APP_ENV` (`development`)
+- `APP_HOST` (`127.0.0.1`)
+- `APP_PORT` (`8000`)
+- `LOG_LEVEL` (`INFO`)
+- `POSTGRES_USER` (`clinic_blog`)
+- `POSTGRES_PASSWORD` (`change_me`)
+- `POSTGRES_DB` (`clinic_blog`)
+- `POSTGRES_HOST` (`localhost`)
+- `POSTGRES_PORT` (`5432`)
+- `DATABASE_URL` (`postgresql+psycopg://clinic_blog:change_me@localhost:5432/clinic_blog`)
+
+## Database Tables & Migrations
+- Database tables: none
+- Migrations: none (Alembic is not yet installed or initialized)
+
+## Decisions Made
+- Runtime & tooling: Python 3.12 managed via `uv` using a flat multi-root layout (no `[build-system]` in `pyproject.toml`), `ruff` for linting/formatting, and `mypy` in `strict = true` mode.
+- Task runner: Replaced Makefile with PowerShell scripts in `scripts/` (`test.ps1`, `run.ps1`, `migrate.ps1`, `e2e.ps1`) wrapping `uv run` commands.
+- Web framework: FastAPI + Pydantic v2 + Uvicorn. `GET /health` currently returns a static `200` JSON `{"status": "ok"}` so unit tests run without a live Postgres instance.
+- Database & queue architecture: Postgres 16 with pgvector (`pgvector/pgvector:pg16` in `docker-compose.yml`), SQLAlchemy 2.x + `psycopg` (v3) for Task 2+, and a Postgres-backed job queue (no Redis).
+- Multi-tenancy & configuration: Every query on tenant data must filter by `clinic_id`. Model names belong in `config/models.yaml` (not yet created); secrets belong strictly in environment variables.
+- Portability: Production target is Linux (`Dockerfile` based on `ghcr.io/astral-sh/uv:python3.12-bookworm-slim`); application code uses `pathlib` with no Windows-specific dependencies.
+
+TASK
+### Task 2: Database and tenant isolation
+
+**Build:** Alembic migrations for every table in section 4. A repository layer where every function requires `clinic_id`.
+
+**Done when:** migrations go up and down cleanly, and a test proves a query for clinic A can never return clinic B's rows.
+
+Reference from BUILD_PLAN.md Section 4 & 5:
+## 4. Data model (summary)
+- `clinics`: id, name, website, niche, timezone, paused, whatsapp number, whatsapp consent and consent time, bridge URL, bridge secret (encrypted), profile (JSON).
+- `source_documents`: niche, url, title, publisher, license note, approved, added by.
+- `source_chunks`: document id, text, embedding.
+- `content_plans` and `plan_items`: clinic id, month, topic, primary and secondary keywords, intent, reasoning, planned slot.
+- `posts`: clinic id, plan item id, status, version, all article fields, claims, scorecard, public URL.
+- `post_versions`: post id, version, snapshot, reason.
+- `jobs`: type, payload, run at, status, attempts, last error, locked at, idempotency key.
+- `notifications`: clinic id, post id, type, status, provider message id.
+- `publish_logs`: post id, action, result, detail.
+- `llm_usage`: clinic id, task, model, input tokens, output tokens, cost, time.
+
+## 5. Post status flow
+planned, drafting, drafted, checking, then either held_for_review or approved. Approved becomes scheduled, then preview_sent, then either on_hold or publishing, and finally published or failed.
+Only `approved` and later states can be previewed or published. `on_hold` is never published until an admin releases it.
+
+Your first reply: restate the task in 5 lines, list the files you will create or change, and list your questions and assumptions. Do not write code yet.

@@ -1,0 +1,65 @@
+Answers to your questions:
+1. Yes: add `clinic_id` (FK + index) to `post_versions`, `publish_logs`, and `jobs` (nullable on `jobs` for non-tenant system jobs), and scope `source_documents` / `source_chunks` repository methods by `clinic_id` (looking up that clinic's `niche`, with optional nullable `clinic_id` on `source_documents` if needed).
+2. Use `1536` dimensions for `source_chunks.embedding` (matching OpenAI `text-embedding-3-small` in `BUILD_PLAN.md` §6).
+3. Yes, both the explicit `posts` article columns (`title`, `meta_description`, `slug`, `h1`/`sections`, `faqs`, `internal_links`, `cta`, `summary`, `claims`, `scorecard`, `public_url` — keep flexible/clean for Task 9) and the `content_plans` / `plan_items` split you proposed are approved.
+4. Store opaque `bridge_secret_encrypted` in the Task 2 DB/repository layer without performing crypto itself (encryption helper will be added in Task 5 / Task 17).
+5. Yes, add `sqlalchemy>=2.0`, `psycopg[binary]>=3.1`, `alembic>=1.13`, and `pgvector>=0.3` to `pyproject.toml`. Note: do NOT output `docs/PROJECT_STATE.md` in this step (that happens in the final state update step). Also note that `scripts/migrate.ps1` currently contains:
+```powershell
+$ErrorActionPreference = "Stop"
+uv run alembic upgrade head
+exit $LASTEXITCODE
+```
+And `pyproject.toml` currently contains:
+```toml
+[project]
+name = "clinic-blog-service"
+version = "0.1.0"
+description = "Autonomous blog service for health clinics"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115.0,<1.0.0",
+    "pydantic>=2.9.0,<3.0.0",
+    "uvicorn>=0.32.0,<1.0.0",
+]
+
+[dependency-groups]
+dev = [
+    "httpx>=0.27.0,<1.0.0",
+    "mypy>=1.11.0,<2.0.0",
+    "pytest>=8.3.0,<9.0.0",
+    "ruff>=0.6.0,<1.0.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+markers = [
+    "e2e: end-to-end tests requiring external services",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unused_configs = true
+files = [
+    "app",
+    "workers",
+    "llm",
+    "sources",
+    "planning",
+    "drafting",
+    "verify",
+    "publish",
+    "whatsapp",
+    "tests",
+]
+```
+
+Approved. Now write the tests and the code, following the output format exactly. Every file complete, path on its own line above each code block, then the commands to run.

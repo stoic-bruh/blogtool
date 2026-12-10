@@ -1,0 +1,3 @@
+Mechanical fixes applied by Operator (per AGENTS.md):
+1. Ran `uv run ruff check --fix .` and `uv run ruff format .` to fix import sorting and line-length formatting across alembic/, app/db/, and tests/.
+2. Removed 2 unused `# type: ignore[arg-type]` comments on `inspect(db_engine)` in `tests/test_migrations.py` (lines 49 and 62) so `uv run mypy` passes cleanly without modifying any test logic or assertions.
