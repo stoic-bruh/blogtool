@@ -1,0 +1,17 @@
+Approved with these answers to your 4 questions. Now write the tests and the code, following the output format exactly. Every file complete, path on its own line above each code block, then the commands to run.
+
+1. Clinic schema mapping:
+   - Store `specialty`, `services`, `locations`, `doctors`, `tone`, `topics_to_include`, `topics_and_claims_to_avoid`, `common_patient_questions`, and posting schedule (`posting_frequency`, `posting_days`, `posting_time`) inside `Clinic.profile` (JSONB), mapped to/from `Clinic` columns (`id`, `name`, `website`, `niche`, `timezone`, `paused`, `whatsapp_number`, `whatsapp_consent`, `whatsapp_consent_at`, `bridge_url`, `bridge_secret_encrypted`). No new Alembic migration needed.
+2. Encryption mechanism & env var:
+   - Use `cryptography.fernet.Fernet` (`cryptography==51.0.1` is already installed in `.venv`; do NOT edit `pyproject.toml`) with environment variable `BRIDGE_ENCRYPTION_KEY` (Fernet key). Raise an explicit error if `BRIDGE_ENCRYPTION_KEY` is missing or invalid.
+   - Provide `encrypt_bridge_secret(plaintext: str, key: str | None = None) -> str` and `decrypt_bridge_secret(ciphertext: str, key: str | None = None) -> str` (using `SecretStr` on input Pydantic models so secrets are never leaked in logs/`repr`).
+3. Notification setup & consent rule:
+   - `whatsapp_consent: bool = False`, `whatsapp_consent_at: datetime | None = None`, `notifications_enabled: bool = False`.
+   - Reject with Pydantic `ValidationError` if `notifications_enabled=True` without `whatsapp_consent=True` and `whatsapp_consent_at is not None` (and non-empty `whatsapp_number`). Also reject if `whatsapp_consent=True` without `whatsapp_consent_at is not None` (must be timezone-aware).
+   - `common_patient_questions`: enforce `min_length=5, max_length=5` of non-empty strings.
+4. Module placement & repository:
+   - Create `app/clinic_profile.py` for the Pydantic models (`ClinicProfileCreate`, `ClinicProfile`, `PostingSchedule`, etc.) and Fernet encryption helpers.
+   - Extend `ClinicRepository` in `app/db/repositories.py` (using `clinic_id` scoping) with methods to create/update/get validated clinic profiles while encrypting `bridge_secret` before storing in `bridge_secret_encrypted`.
+   - Write `tests/test_clinic_profile.py` covering: (a) validation rejecting notification setup without recorded consent (and consent without timestamp), (b) consent defaulting to `False` with `None` timestamp, (c) bridge secret stored encrypted in Postgres (ciphertext != plaintext, decrypts back to plaintext, never logged), (d) full profile fields including 5 patient questions persisted and loaded by `clinic_id`.
+
+Reminder: Python 3.12, `mypy --strict`, `ruff check .`, `ruff format --check .`. Preserve existing `ClinicRepository` methods (`create`, `get_by_id`, `set_paused`) so existing tests stay green. Give every file in full, path on its own line above each code block.

@@ -11,6 +11,13 @@ from sqlalchemy import and_, or_, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
+from app.clinic_profile import (
+    ClinicProfile,
+    ClinicProfileCreate,
+    ClinicProfileUpdate,
+    decrypt_bridge_secret,
+    encrypt_bridge_secret,
+)
 from app.db.models import (
     Clinic,
     ContentPlan,
@@ -96,6 +103,10 @@ class InvalidPostStatusTransitionError(ValueError):
     """Raised when a post state transition violates Section 5 rules."""
 
 
+class ClinicNotFoundError(LookupError):
+    """Raised when a clinic record is not found for the given clinic_id."""
+
+
 class ClinicRepository:
     """Tenant-scoped repository for clinics."""
 
@@ -147,6 +158,123 @@ class ClinicRepository:
         clinic.paused = paused
         self._session.flush()
         return clinic
+
+    def create_with_profile(
+        self,
+        profile_data: ClinicProfileCreate,
+        *,
+        encryption_key: str | None = None,
+    ) -> ClinicProfile:
+        validated_website = _validate_http_url(profile_data.website, require_https=False)
+        validated_bridge_url = (
+            _validate_http_url(profile_data.bridge_url, require_https=True)
+            if profile_data.bridge_url
+            else ""
+        )
+        encrypted_secret = profile_data.encrypt_secret(key=encryption_key) or ""
+        clinic = Clinic(
+            name=profile_data.name,
+            website=validated_website,
+            niche=profile_data.effective_niche,
+            timezone=profile_data.timezone,
+            paused=profile_data.paused,
+            whatsapp_number=profile_data.whatsapp_number or "",
+            whatsapp_consent=profile_data.whatsapp_consent,
+            whatsapp_consent_at=profile_data.whatsapp_consent_at,
+            bridge_url=validated_bridge_url,
+            bridge_secret_encrypted=encrypted_secret,
+            profile=profile_data.to_profile_payload(),
+        )
+        self._session.add(clinic)
+        self._session.flush()
+        return ClinicProfile.from_clinic_orm(clinic)
+
+    def get_profile(self, clinic_id: uuid.UUID) -> ClinicProfile | None:
+        clinic = self.get_by_id(clinic_id)
+        if clinic is None:
+            return None
+        return ClinicProfile.from_clinic_orm(clinic)
+
+    def update_profile(
+        self,
+        clinic_id: uuid.UUID,
+        updates: ClinicProfileUpdate,
+        *,
+        encryption_key: str | None = None,
+    ) -> ClinicProfile:
+        clinic = self.get_by_id(clinic_id)
+        if clinic is None:
+            raise ClinicNotFoundError(f"Clinic {clinic_id} not found.")
+
+        current = ClinicProfile.from_clinic_orm(clinic)
+        update_dict = updates.model_dump(exclude_unset=True)
+
+        raw_secret = update_dict.pop("bridge_secret", None)
+        if raw_secret is not None:
+            secret_str = raw_secret.get_secret_value()
+            clinic.bridge_secret_encrypted = (
+                encrypt_bridge_secret(secret_str, key=encryption_key) if secret_str else ""
+            )
+
+        merged_fields: dict[str, Any] = {
+            "name": current.name,
+            "website": current.website,
+            "specialty": current.specialty,
+            "niche": current.niche,
+            "timezone": current.timezone,
+            "paused": current.paused,
+            "services": list(current.services),
+            "locations": list(current.locations),
+            "doctors": list(current.doctors),
+            "tone": current.tone,
+            "topics_to_include": list(current.topics_to_include),
+            "topics_and_claims_to_avoid": list(current.topics_and_claims_to_avoid),
+            "common_patient_questions": list(current.common_patient_questions),
+            "posting_frequency": current.posting_frequency,
+            "posting_days": list(current.posting_days),
+            "posting_time": current.posting_time,
+            "whatsapp_number": current.whatsapp_number,
+            "whatsapp_consent": current.whatsapp_consent,
+            "whatsapp_consent_at": current.whatsapp_consent_at,
+            "notifications_enabled": current.notifications_enabled,
+            "bridge_url": current.bridge_url,
+        }
+        merged_fields.update(update_dict)
+
+        validated = ClinicProfileCreate(**merged_fields)
+        validated_website = _validate_http_url(validated.website, require_https=False)
+        validated_bridge_url = (
+            _validate_http_url(validated.bridge_url, require_https=True)
+            if validated.bridge_url
+            else ""
+        )
+
+        clinic.name = validated.name
+        clinic.website = validated_website
+        clinic.niche = validated.effective_niche
+        clinic.timezone = validated.timezone
+        clinic.paused = validated.paused
+        clinic.whatsapp_number = validated.whatsapp_number or ""
+        clinic.whatsapp_consent = validated.whatsapp_consent
+        clinic.whatsapp_consent_at = validated.whatsapp_consent_at
+        clinic.bridge_url = validated_bridge_url
+        clinic.profile = validated.to_profile_payload()
+
+        self._session.flush()
+        return ClinicProfile.from_clinic_orm(clinic)
+
+    def get_decrypted_bridge_secret(
+        self,
+        clinic_id: uuid.UUID,
+        *,
+        encryption_key: str | None = None,
+    ) -> str | None:
+        clinic = self.get_by_id(clinic_id)
+        if clinic is None:
+            raise ClinicNotFoundError(f"Clinic {clinic_id} not found.")
+        if not clinic.bridge_secret_encrypted:
+            return None
+        return decrypt_bridge_secret(clinic.bridge_secret_encrypted, key=encryption_key)
 
 
 class SystemSourceRepository:

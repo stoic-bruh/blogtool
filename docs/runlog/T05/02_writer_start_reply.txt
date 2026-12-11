@@ -1,0 +1,22 @@
+Task Restatement (5 Lines)
+We are building Task 5 (Clinic profile) for the autonomous health clinic blog service.
+The module defines a Pydantic clinic profile schema and persistence layer covering clinic identity, specialty, services, locations, doctors, tone, topic rules, five common patient questions, and posting schedule.
+It also handles WhatsApp contact/consent (defaulting consent to false with a timestamp) and WordPress/PHP bridge URL and encrypted secret storage.
+Validation must reject WhatsApp notification setup when consent is not recorded, and bridge secrets must be stored encrypted rather than in plaintext.
+All tenant data access must include clinic_id and follow the project's typing, error-handling, and test-first rules.
+
+Files Likely to Create or Change
+- app/schemas/clinic_profile.py (or app/clinic_profile.py — new Pydantic profile models and validation/encryption helpers)
+- app/db/repositories.py (potential extension or helper methods on ClinicRepository if needed)
+- tests/test_clinic_profile.py (new test suite covering "Done when" validation, encryption, and persistence)
+
+Questions & Ambiguities
+1. Existing Clinic schema mapping: Should specialty, services, locations, doctors, tone, include/avoid topics, five common patient questions, and posting frequency/days/time live inside Clinic.profile JSONB, or do you expect new columns/Alembic migration?
+2. Encryption mechanism & env var: What symmetric encryption scheme and environment variable name should encrypt/decrypt bridge_secret_encrypted, and should decryption return a secret type / be restricted to publisher/bridge workflows?
+3. Exact "notification setup" rule: Does validation reject whenever whatsapp_number is set without whatsapp_consent=True (and whatsapp_consent_at), or only when notifications/previews are enabled while whatsapp_consent is False? Also, must the "five common patient questions" enforce min_length=5, max_length=5 items?
+4. Module placement & repository contract: Where should the new module live, and should persistence go through ClinicRepository?
+
+Assumptions
+- Existing pyproject.toml dependencies are used without adding new packages unless approved.
+- whatsapp_consent defaults to False with whatsapp_consent_at = None, and setting whatsapp_consent=True requires a valid whatsapp_consent_at timestamp (or sets one explicitly).
+- ClinicRepository updates/reads remain scoped by clinic identifier (clinic_id / id) and never swallow exceptions.

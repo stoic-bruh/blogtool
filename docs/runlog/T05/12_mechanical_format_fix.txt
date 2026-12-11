@@ -1,0 +1,2 @@
+Mechanical formatting fix applied by operator (per AGENTS.md):
+Ran `uv run ruff format app/clinic_profile.py` to format line 40.

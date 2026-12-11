@@ -1,0 +1,13 @@
+High Severity
+1. Incomplete Consent Timestamp Validation (note: caused by summarized review snippet; _validate_consent_timestamp_tz is already implemented in app/clinic_profile.py).
+2. Missing clinic_id Scoping & Truncated Repository Implementation (note: caused by summarized review snippet; get_profile, update_profile, get_decrypted_bridge_secret all query by clinic_id).
+
+Medium Severity
+1. Unbounded String and List Sizes (app/clinic_profile.py, ClinicProfileBase / PostingSchedule / ClinicProfileUpdate): add explicit max_length bounds to string fields (matching DB limits: name<=255, website<=512, niche<=128, timezone<=64, whatsapp_number<=32, bridge_url<=1024, etc.) and list fields.
+2. Blank List Items Not Rejected (note: _validate_string_lists and _validate_five_questions are already implemented in app/clinic_profile.py).
+3. Missing Format Validation on Contact, Schedule, and Timezone Fields (app/clinic_profile.py, ClinicProfileBase / ClinicProfileUpdate): validate timezone with ZoneInfo, whatsapp_number format when provided, and posting_time format (HH:MM).
+4. Test Suite Visibility (note: caused by summarized review snippet).
+
+Low Severity
+1. Stripping Whitespace from Bridge Secret (app/clinic_profile.py, encrypt_secret): avoid mutating secret values with .strip().
+2. Unverified Helper _validate_http_url (note: already implemented in app/db/repositories.py).

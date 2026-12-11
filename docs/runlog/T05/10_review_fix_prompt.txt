@@ -1,0 +1,14 @@
+The operator ran the security review on Task 5. Real findings to address:
+
+1. Medium — Unbounded String and List Sizes (`app/clinic_profile.py`, `ClinicProfileBase`, `PostingSchedule`, `ClinicProfileUpdate`):
+   - Add explicit `max_length` constraints to string fields (matching DB limits: `name` <= 255, `website` <= 512, `specialty` <= 128, `niche` <= 128, `timezone` <= 64, `tone` <= 255, `posting_frequency` <= 64, `posting_time` <= 16, `whatsapp_number` <= 32, `bridge_url` <= 1024) and reasonable `max_length` bounds on list fields (`services`, `locations`, `doctors`, `topics_to_include`, `topics_and_claims_to_avoid`, `posting_days`, e.g. `max_length=50`).
+
+2. Medium — Missing Format Validation on Contact, Schedule, and Timezone Fields (`app/clinic_profile.py`, `ClinicProfileBase`, `ClinicProfileUpdate`):
+   - Validate `timezone` using `zoneinfo.ZoneInfo` (reject invalid IANA timezone names).
+   - Validate `whatsapp_number` when provided (e.g. E.164 pattern `^\+[1-9]\d{6,14}$`).
+   - Validate `posting_time` as `HH:MM` 24-hour format (`^([01]\d|2[0-3]):[0-5]\d$`).
+
+3. Low — Avoid `.strip()` on `bridge_secret` (`app/clinic_profile.py`, `ClinicProfileCreate.encrypt_secret`):
+   - Do not mutate secrets with `.strip()`; check `if not secret_value:` directly.
+
+Find the root cause first and state it in two lines. Then give the minimum fix as complete files (`app/clinic_profile.py` and `tests/test_clinic_profile.py` with tests for invalid timezone, invalid whatsapp_number, invalid posting_time, and oversized string), in the same output format, plus the commands to re-run. Remember to preserve `db_session` from `conftest.py` (do NOT define a local `db_session` fixture in `tests/test_clinic_profile.py`) and use `datetime.UTC`.
