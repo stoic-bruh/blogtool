@@ -1,0 +1,19 @@
+Task Restatement
+1. Build a DataForSEO client behind a clean interface, paired with a deterministic offline fake for tests.
+2. Take a clinic's services and locations from its profile and fetch keyword ideas, volumes, and top search results.
+3. Pass the search data and existing posts to the configured `topic_planning` small model to cluster and choose monthly topics (default 8) with primary/secondary keywords, search intent, local angle, and a short reason.
+4. Skip any topic that duplicates existing posts and persist the resulting `ContentPlan` and `PlanItem` records scoped strictly by `clinic_id`.
+5. Prove completion offline with tests generating 8 distinct items for a sample clinic against the fake client and fake LLM.
+
+Files to Create or Change
+- app/dataforseo.py (or planning/dataforseo.py)
+- app/keyword_plan.py (or planning/keyword_plan.py)
+- tests/test_keyword_plan.py, tests/test_dataforseo.py
+- Possibly app/db/repositories.py, .env.example
+
+Questions
+1. DataForSEO endpoints & docs (Rule 5): exact endpoints for keyword ideas + volumes and top search results, expected request/response fields, env var names, and HTTP client.
+2. Existing codebase files (ContentPlan, PlanItem, Post, ClinicProfile, llm.call).
+3. SERP fetch scope (all ideas vs top N by volume).
+4. Duplicate detection & shortfall behavior.
+5. Scope & idempotency (whether to register a job handler now; duplicate month behavior).

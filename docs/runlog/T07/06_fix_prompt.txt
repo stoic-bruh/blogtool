@@ -1,0 +1,16 @@
+The operator ran the commands. `planning/__init__.py`, `planning/dataforseo.py`, and `planning/keyword_plan.py` passed `ruff check .` and `mypy --strict` with 0 errors, and all 5 tests in `tests/test_dataforseo.py` passed.
+
+Remaining errors in the 2 test files + formatting:
+1. `tests/test_dataforseo.py:120, 213` (`uv run mypy`):
+   `Item "Buffer" / "SupportsRead[bytes]" / "Iterable[bytes]" of ... has no attribute "decode"`
+   Root cause: `assert req.data is not None` does not narrow `urllib.request.Request.data` to `bytes`; use `assert isinstance(req.data, bytes)`.
+
+2. `tests/test_keyword_plan.py` (`uv run mypy` + `uv run pytest -v`):
+   - `_create_sample_clinic` constructed `ClinicProfile(...)` instead of `ClinicProfileCreate(...)` and called `ClinicRepository(db_session).create_with_profile(name=name, profile=profile)` instead of `ClinicRepository(db_session).create_with_profile(profile)`.
+   - `ClinicProfileCreate` requires: `name`, `website` (e.g. `"https://sunrise-dental.example.com"`), `specialty`, `services`, `locations`, `common_patient_questions` (must have 5 items, not 2), `posting_frequency` (e.g. `"weekly"`), `posting_days` (e.g. `["Monday", "Thursday"]`), `posting_time` (e.g. `"09:00"`).
+   - `llm.FakeLLMProvider(...)` takes keyword-only `payload=...` (`Mapping[str, Any] | str | None = None`), NOT a positional `[str]` list (`llm.FakeLLMProvider(payload=llm_output.model_dump_json())`).
+
+3. `uv run ruff format --check .`:
+   4 files (`planning/dataforseo.py`, `planning/keyword_plan.py`, `tests/test_dataforseo.py`, `tests/test_keyword_plan.py`) need `ruff format` wrapping.
+
+Find the root cause first and state it in two lines. Then give the minimum fix as complete files for `tests/test_dataforseo.py` and `tests/test_keyword_plan.py` (no changes needed to `planning/*.py` logic), plus the commands to re-run.

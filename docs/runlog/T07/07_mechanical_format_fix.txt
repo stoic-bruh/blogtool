@@ -1,0 +1,2 @@
+Mechanical formatting fix applied by operator (per AGENTS.md):
+Ran `uv run ruff format planning/ tests/test_dataforseo.py tests/test_keyword_plan.py` after Fix Round 1.

@@ -1,0 +1,32 @@
+Approved with these verified answers. Now write the tests and the code, following the output format exactly. Every file complete, path on its own line above each code block, then the commands to run.
+
+1. Verified DataForSEO v3 API Endpoints & Auth (no guessing):
+   - Auth: HTTP Basic Auth using `DATAFORSEO_LOGIN` and `DATAFORSEO_PASSWORD` env vars (`Content-Type: application/json`).
+   - Keyword Ideas + Volumes:
+     `POST https://api.dataforseo.com/v3/dataforseo_labs/google/keyword_ideas/live`
+     Request body: `[{"keywords": [...], "location_name": ..., "language_name": "English", "limit": ..., "order_by": ["keyword_info.search_volume,desc"]}]` (or `location_code`, optional).
+     Response: `tasks[0].status_code == 20000`, `tasks[0].result` list of items with `keyword`, `keyword_info.search_volume`, `keyword_info.cpc`, `keyword_info.competition`, `keyword_properties.keyword_difficulty`, `search_intent_info.main_intent`.
+   - Top Search Results (SERP):
+     `POST https://api.dataforseo.com/v3/serp/google/organic/live/regular`
+     Request body: `[{"keyword": ..., "location_name": ..., "language_code": "en", "device": "desktop", "depth": 10}]`
+     Response: `tasks[0].status_code == 20000`, `tasks[0].result[0].items` where `item["type"] == "organic"` has `rank_absolute`, `domain`, `title`, `url`, `description`.
+   - Use Python stdlib `urllib.request` (no new dependencies; do NOT edit `pyproject.toml`).
+
+2. Module Placement:
+   - Use the existing `planning/` package: `planning/dataforseo.py`, `planning/keyword_plan.py`, and `planning/__init__.py`.
+   - Tests: `tests/test_dataforseo.py` and `tests/test_keyword_plan.py`.
+
+3. Existing DB & LLM Signatures (exact):
+   - `ClinicProfile` (`app/clinic_profile.py`): `services: list[str]`, `locations: list[str]`, `specialty: str`, `topics_to_include: list[str]`, `topics_and_claims_to_avoid: list[str]`, `common_patient_questions: list[str]`. Load via `ClinicRepository(session).get_profile(clinic_id)`.
+   - `ContentPlanRepository(session)`: `create(clinic_id, *, month, status="draft") -> ContentPlan`, `get_by_id(clinic_id, plan_id)`, `list_for_clinic(clinic_id)`. (Check `list_for_clinic` or `select(ContentPlan)` scoped by `clinic_id` + `month` to raise an explicit error if a plan already exists for `(clinic_id, month)`).
+   - `PlanItemRepository(session).create(clinic_id, *, content_plan_id, topic, primary_keyword, secondary_keywords, intent, reasoning, planned_slot=None, status="planned") -> PlanItem`. Note `PlanItem` has `reasoning: str` (not `local_angle`/`reason` columns), so persist both `local_angle` and `reason` into `PlanItem.reasoning` (e.g., `f"Local angle: {local_angle} | Reason: {reason}"`) and also return `local_angle` and `reason` on the returned `PlannedTopic` / `KeywordPlanResult` DTOs.
+   - `PostRepository(session).list_for_clinic(clinic_id) -> list[Post]` (where `Post` has `title`, `slug`, `plan_item_id`).
+   - `llm.call("topic_planning", messages, schema, *, session=session, clinic_id=clinic_id, provider_override=llm_provider, config_path=config_path)` returns the validated Pydantic `schema` instance.
+
+4. SERP Scope, Deduplication & Shortfall:
+   - Fetch SERP top search results for the top N keyword ideas by search volume (default `serp_top_n: int = 10`).
+   - Collect existing post titles/slugs (and linked `PlanItem` primary keywords if any) for `clinic_id` and pass them in the `topic_planning` prompt so the LLM avoids them; also filter out any returned topic that duplicates an existing post title/slug/keyword or another item in the same plan.
+   - Default `target_count: int = 8`; raise an explicit `ValueError` if fewer than `target_count` distinct non-duplicate items remain.
+   - Offline tests (`tests/test_keyword_plan.py`, `tests/test_dataforseo.py`) must use `db_session` from `tests/conftest.py` (never define a local `db_session` fixture), `FakeDataForSEOClient`, and `FakeLLMProvider` (`llm.FakeLLMProvider`).
+
+Reminder: Python 3.12, `mypy --strict`, `ruff check .`, `ruff format --check .`. Give every file in full, path on its own line above each code block.
