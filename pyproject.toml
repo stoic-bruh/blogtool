@@ -16,6 +16,9 @@ dependencies = [
     "uvicorn>=0.32.0,<1.0.0",
 ]
 
+[project.scripts]
+sources = "sources.cli:main"
+
 [dependency-groups]
 dev = [
     "httpx>=0.27.0,<1.0.0",

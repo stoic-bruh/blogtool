@@ -1,0 +1,23 @@
+Approved with these answers to your questions. Now write the tests and the code, following the output format exactly. Every file complete, path on its own line above each code block, then the commands to run.
+
+1. Existing DB & config conventions (important):
+   - `SourceDocument` columns: `id`, `clinic_id` (nullable UUID), `niche`, `url`, `title`, `publisher`, `license_note`, `approved` (bool, default False), `added_by`, `created_at`.
+   - `SourceChunk` columns: `id`, `document_id` (FK `source_documents.id`), `chunk_index` (int), `text` (Text — note it is `text`, NOT `content`!), `embedding` (`Vector(1536)`). There is NO `token_count` or `clinic_id` column on `SourceChunk`.
+   - `SystemSourceRepository` currently has `create_shared_document(...) -> SourceDocument`. Keep it and add `add_shared_chunk(document_id, *, chunk_index, text, embedding) -> SourceChunk`, `approve_document(document_id: uuid.UUID) -> SourceDocument`, and `retrieve_approved_chunks(niche: str, query_embedding: list[float], k: int, *, clinic_id: uuid.UUID | None = None) -> list[tuple[SourceChunk, SourceDocument, float]]` (strictly filtering `SourceDocument.approved.is_(True)`, `SourceDocument.niche == niche`, and `SourceDocument.clinic_id.is_(None)` when `clinic_id is None`, or `or_(SourceDocument.clinic_id.is_(None), SourceDocument.clinic_id == clinic_id)` when `clinic_id` is given — never another clinic's docs).
+   - For `app/db/repositories.py`, give ONLY the updated `SystemSourceRepository` (or clearly marked section) so we merge it cleanly without touching the other 11 repository classes.
+2. Runtime dependencies:
+   - Stay strictly on Python stdlib (`urllib.request`, `html.parser`, deterministic ~500-token chunker) + `openai` (`openai==3.66.0` already installed) — NO new packages.
+   - Add `[project.scripts] sources = "sources.cli:main"` to `pyproject.toml`.
+3. Embeddings & `config/models.yaml`:
+   - Put `sources/embeddings.py` with `EmbeddingProvider` protocol, `OpenAIEmbeddingProvider` (using `openai.OpenAI(api_key=...).embeddings.create(model=..., input=..., dimensions=1536)` -> `response.data[i].embedding`), and deterministic `FakeEmbeddingProvider` for tests.
+   - Add `embeddings` entry in `config/models.yaml` (`provider: openai`, `model: text-embedding-3-small`, `dimensions: 1536`) preserving existing `default_monthly_spend_cap_usd` and `tasks` (`topic_planning`, `article_drafting`, `fact_checking`).
+4. CLI flags & licence enforcement:
+   - `sources add <niche> <url> --license-note "..."` (`--license-note` required and non-empty; reject blank notes or restrictive phrases like `"all rights reserved"`). Optional `--title`, `--publisher`, `--added-by` (defaulting to extracted `<title>`, URL hostname, `"cli"`).
+   - `sources approve <id>` parses UUID and marks `approved=True` (exiting non-zero with clear error if not found).
+   - Duplicate `(niche, url)` for shared docs: fail explicitly with a clear `ValueError` / non-zero CLI exit if already exists.
+5. `retrieve(niche, query, k, *, session, clinic_id=None, embedder=None, config_path=None)` exported from `sources/__init__.py` returning typed `RetrievedChunk` objects (`chunk_id`, `document_id`, `chunk_index`, `text`, `title`, `url`, `publisher`, `license_note`, `distance`).
+6. Tests (`tests/test_sources.py`):
+   - Use shared `db_session` fixture from `tests/conftest.py` (do NOT define a local `db_session` fixture).
+   - Prove unapproved chunks are NEVER returned by `retrieve`, even when they are the closest/only match; after `approve`, they ARE returned with `document_id`; clinic isolation is preserved; `--license-note` is required and restrictive licences are rejected; ~500-token chunking splits long text cleanly.
+
+Reminder: Python 3.12, `mypy --strict`, `ruff check .`, `ruff format --check .`.

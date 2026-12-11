@@ -1,0 +1,4 @@
+Fixes applied after initial T06 run:
+1. app/db/repositories.py: wrapped long error message line (E501) and added cast(SourceChunk/SourceDocument/Any) in SystemSourceRepository.retrieve_approved_chunks for strict mypy.
+2. sources/ingest.py: ran `uv run ruff format` for line wrapping.
+3. tests/test_sources.py: replaced bare uuid.uuid4() for clinic_a and clinic_b in test_niche_and_clinic_isolation_on_retrieve with ClinicRepository(db_session).create(...).id (preserving all assertions unchanged).

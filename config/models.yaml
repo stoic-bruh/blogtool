@@ -21,3 +21,8 @@ tasks:
     max_tokens: 2048
     input_cost_per_1m: "0.15"
     output_cost_per_1m: "0.60"
+
+embeddings:
+  provider: openai
+  model: text-embedding-3-small
+  dimensions: 1536

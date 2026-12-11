@@ -4,7 +4,7 @@ import re
 import uuid
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlparse
 
 from sqlalchemy import and_, or_, select, text
@@ -280,6 +280,8 @@ class ClinicRepository:
 class SystemSourceRepository:
     """System/admin repository for shared niche-level source documents."""
 
+    EXPECTED_EMBEDDING_DIM = 1536
+
     def __init__(self, session: Session) -> None:
         self._session = session
 
@@ -295,6 +297,18 @@ class SystemSourceRepository:
         approved: bool = False,
     ) -> SourceDocument:
         validated_url = _validate_http_url(url, require_https=False)
+        existing = self._session.scalars(
+            select(SourceDocument).where(
+                SourceDocument.clinic_id.is_(None),
+                SourceDocument.niche == niche,
+                SourceDocument.url == validated_url,
+            )
+        ).first()
+        if existing is not None:
+            raise ValueError(
+                f"Shared source document already exists for "
+                f"niche={niche!r} and url={validated_url!r}"
+            )
         doc = SourceDocument(
             clinic_id=None,
             niche=niche,
@@ -308,6 +322,89 @@ class SystemSourceRepository:
         self._session.add(doc)
         self._session.flush()
         return doc
+
+    def add_shared_chunk(
+        self,
+        document_id: uuid.UUID,
+        *,
+        chunk_index: int,
+        text: str,
+        embedding: list[float],
+    ) -> SourceChunk:
+        if len(embedding) != self.EXPECTED_EMBEDDING_DIM:
+            raise ValueError(
+                f"Expected embedding of dimension {self.EXPECTED_EMBEDDING_DIM}, "
+                f"got {len(embedding)}"
+            )
+        document = self._session.get(SourceDocument, document_id)
+        if document is None:
+            raise ValueError(f"SourceDocument {document_id} not found")
+        if document.clinic_id is not None:
+            raise ValueError(
+                f"SourceDocument {document_id} is tenant-scoped, not a shared document"
+            )
+        chunk = SourceChunk(
+            document_id=document_id,
+            chunk_index=chunk_index,
+            text=text,
+            embedding=embedding,
+        )
+        self._session.add(chunk)
+        self._session.flush()
+        return chunk
+
+    def approve_document(self, document_id: uuid.UUID) -> SourceDocument:
+        document = self._session.get(SourceDocument, document_id)
+        if document is None:
+            raise ValueError(f"SourceDocument {document_id} not found")
+        document.approved = True
+        self._session.flush()
+        return document
+
+    def retrieve_approved_chunks(
+        self,
+        niche: str,
+        query_embedding: list[float],
+        k: int,
+        *,
+        clinic_id: uuid.UUID | None = None,
+    ) -> list[tuple[SourceChunk, SourceDocument, float]]:
+        if k <= 0:
+            return []
+        if len(query_embedding) != self.EXPECTED_EMBEDDING_DIM:
+            raise ValueError(
+                f"Expected query embedding of dimension {self.EXPECTED_EMBEDDING_DIM}, "
+                f"got {len(query_embedding)}"
+            )
+        scope_filter = (
+            SourceDocument.clinic_id.is_(None)
+            if clinic_id is None
+            else or_(
+                SourceDocument.clinic_id.is_(None),
+                SourceDocument.clinic_id == clinic_id,
+            )
+        )
+        distance_expr = SourceChunk.embedding.cosine_distance(query_embedding).label("distance")
+        stmt = (
+            select(SourceChunk, SourceDocument, distance_expr)
+            .join(SourceDocument, SourceChunk.document_id == SourceDocument.id)
+            .where(
+                SourceDocument.approved.is_(True),
+                SourceDocument.niche == niche,
+                scope_filter,
+            )
+            .order_by(distance_expr.asc(), SourceChunk.chunk_index.asc())
+            .limit(k)
+        )
+        rows = self._session.execute(stmt).all()
+        return [
+            (
+                cast(SourceChunk, chunk),
+                cast(SourceDocument, document),
+                float(cast(Any, distance)),
+            )
+            for chunk, document, distance in rows
+        ]
 
 
 class SourceRepository:

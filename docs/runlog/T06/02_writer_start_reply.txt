@@ -1,0 +1,18 @@
+Task Restatement
+Build a CLI tool providing sources add <niche> <url> and sources approve <id>, plus a retrieve(niche, query, k) function.
+sources add fetches the URL, extracts main page text, splits it into ~500-token chunks, embeds each chunk into Vector(1536), and stores the document as approved=False with a required licence note.
+sources approve <id> marks an existing SourceDocument as approved=True so its chunks become eligible for retrieval.
+retrieve(niche, query, k) embeds the query and runs a pgvector similarity search returning only chunks from approved documents along with their document_ids.
+Write tests first against real Postgres/pgvector proving unapproved chunks are never returned and required licence metadata is enforced.
+
+Files to Create or Change
+Create: sources/cli.py, sources/__main__.py, sources/ingest.py, sources/embeddings.py, sources/retriever.py, tests/test_sources.py
+Change: sources/__init__.py, app/db/repositories.py, config/models.yaml, pyproject.toml
+
+Questions
+1. Existing codebase files
+2. Tenant scope (clinic_id) vs. shared source packs
+3. Runtime dependencies (stdlib vs new packages)
+4. Embeddings provider & llm/ placement
+5. CLI flags & licence enforcement
+6. Duplicate URLs / re-ingest
