@@ -1,0 +1,20 @@
+### Task Restatement
+Build a three-step article draft generator (brief -> outline -> draft) under drafting/ using ClinicProfile and RetrievedChunk sources.
+Enforce strict clinical and brand rules in system prompts.
+Produce structured JSON validated by Pydantic (SEO title <= 60 chars, meta description <= 155 chars, slug, H1, sections with H2/Markdown/claims linked to source_chunk_id, FAQs, internal link suggestions, CTA, one-line summary).
+Verify every clinical claim references a valid chunk_id from retrieved sources and all queries are clinic_id scoped.
+Deliver pytest coverage plus a gated live test.
+
+### Files to Create or Change
+- drafting/schemas.py
+- drafting/prompts.py
+- drafting/generator.py
+- drafting/__init__.py
+- tests/test_drafting.py
+
+### Questions
+1. Persistence & lifecycle
+2. Entry-point inputs
+3. Model task key
+4. Zero retrieved sources
+5. Live test gating

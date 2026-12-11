@@ -1,0 +1,4 @@
+Mechanical alignments applied by operator when writing Task 9 files:
+1. drafting/generator.py & tests/test_drafting.py: imported EmbeddingProvider from sources.embeddings (instead of llm.embeddings), used Python 3.12 PEP 695 type parameter on _call_structured_step, and wrapped PostStatus(post.status) for DraftResult.
+2. drafting/prompts.py: formatted profile.locations and profile.doctors as list[str] matching ClinicProfile.
+3. tests/test_drafting.py: aligned SequenceLLMProvider with TaskModelConfig / ProviderResponse(raw_json=..., input_tokens=..., output_tokens=...), used ClinicProfileCreate + ClinicRepository.create_with_profile + ContentPlanRepository.create + PlanItemRepository.create, and used SourceChunk.id.

@@ -1,7 +1,7 @@
 # PROJECT_STATE.md
 
-**Current Milestone:** Task 8 (Duplicate Detection) Complete
-**Verification Status:** All checks passing — `pytest` (53 passed), `ruff check`, `ruff format --check`, and strict `mypy`.
+**Current Milestone:** Task 9 (Draft Generator) Complete
+**Verification Status:** All checks passing — `pytest` (58 passed, 1 skipped live `@pytest.mark.e2e` test gated by `RUN_LIVE_TESTS=1` + `OPENAI_API_KEY`), `ruff check`, `ruff format --check`, and strict `mypy` (43 source files).
 
 ---
 
@@ -15,6 +15,7 @@
 - **Task 6 — Source Packs:** CLI (`sources add <niche> <url> --license-note ...`, `sources approve <id>`), HTML main-text extraction, ~500-token chunking, embedding abstraction (`OpenAIEmbeddingProvider`, `FakeEmbeddingProvider`) configured in `config/models.yaml`, and pgvector `retrieve(niche, query, k)` strictly filtering `approved = True`.
 - **Task 7 — Keyword Plan:** DataForSEO v3 client (`HttpDataForSEOClient`, `FakeDataForSEOClient`) and `generate_keyword_plan(...)` clustering ideas + SERP results via `llm.call("topic_planning", ...)`.
 - **Task 8 — Duplicate Detection:** Added `posts.embedding` (`Vector(1536)`) via `0002_post_embedding` migration, calibrated `duplicate_detection.similarity_threshold: 0.60` in `config/models.yaml`, added `planning/duplicates.py` (`find_duplicate_posts`, `assert_not_duplicate_before_drafting`), and integrated semantic duplicate filtering into `generate_keyword_plan`.
+- **Task 9 — Draft Generator:** Implemented 3-step article drafting (`drafting/schemas.py`, `drafting/prompts.py`, `drafting/generator.py`) with clinic profile + pgvector source retrieval, brief -> outline -> draft JSON generation via `llm.call("article_drafting", ...)`, strict claim-to-source-chunk validation, `Post` creation/transition (`DRAFTING` -> `DRAFTED`), and `PostVersion` (`initial_draft`) snapshotting.
 
 ---
 
@@ -39,6 +40,11 @@
 │       └── session.py
 ├── config/
 │   └── models.yaml
+├── drafting/
+│   ├── __init__.py
+│   ├── generator.py
+│   ├── prompts.py
+│   └── schemas.py
 ├── llm/
 │   ├── __init__.py
 │   ├── client.py
@@ -60,11 +66,12 @@
 ├── tests/
 │   ├── test_clinic_profile.py  # 7 tests (Task 5)
 │   ├── test_dataforseo.py      # 5 tests (Task 7)
+│   ├── test_drafting.py        # 5 tests + 1 gated e2e live test (Task 9)
 │   ├── test_duplicates.py      # 5 tests (Task 8)
 │   ├── test_keyword_plan.py    # 5 tests (Task 7)
 │   ├── test_llm.py             # 4 tests (Task 4)
 │   ├── test_sources.py         # 13 tests (Task 6)
-│   └── ...                     # 14 tests (Tasks 1–3; 53 tests total)
+│   └── ...                     # 14 tests (Tasks 1–3; 59 tests total)
 └── workers/
     ├── __init__.py
     ├── registry.py
@@ -95,6 +102,12 @@
 - `config/models.yaml`: `default_monthly_spend_cap_usd`, `tasks` (`topic_planning`, `article_drafting`, `fact_checking`), `embeddings` (`provider: openai`, `model: text-embedding-3-small`, `dimensions: 1536`), `duplicate_detection` (`similarity_threshold: 0.60`)
 - `sources/`: `IngestedSource`, `RetrievedChunk`, `approve_source`, `ingest_source`, `retrieve`, `sources.cli:main`
 
+### `drafting/`
+- `drafting/schemas.py`: `ClinicalClaim`, `DraftSection`, `FAQItem`, `InternalLinkSuggestion`, `CallToAction`, `ArticleBrief`, `OutlineSection`, `ArticleOutline`, `ArticleDraft`, `DraftResult`
+- `drafting/prompts.py`: `DRAFTING_SYSTEM_RULES`, `build_brief_prompt`, `build_outline_prompt`, `build_draft_prompt`
+- `drafting/generator.py`: `generate_article_draft`, `InsufficientSourcesError`, `InvalidClaimSourceError`, `MissingPlanItemError`, `MissingClinicProfileError`
+- `drafting/__init__.py`: re-exports all public symbols from `drafting.schemas`, `drafting.prompts`, and `drafting.generator`.
+
 ### `planning/`
 - `planning/dataforseo.py`: `DataForSEOClient`, `HttpDataForSEOClient`, `FakeDataForSEOClient`, `KeywordIdea`, `SerpResult`, errors
 - `planning/duplicates.py`: `DuplicateMatch`, `DuplicateTopicError`, `load_duplicate_threshold`, `build_duplicate_embedding_text`, `embed_post_text`, `find_duplicate_posts`, `assert_not_duplicate_before_drafting`
@@ -124,11 +137,11 @@
 
 - **Calibrated pgvector Duplicate Threshold (`0.60`):** Measured cosine similarity under `FakeEmbeddingProvider` on realistic clinic near-duplicates (`0.6647`–`0.7153`) vs. distinct topics (`0.0772`–`0.0927`) and configured `duplicate_detection.similarity_threshold: 0.60` in `config/models.yaml`.
 - **Two-Stage Duplicate Enforcement:** Semantic duplicate checks run during `generate_keyword_plan` (skipping near-duplicates) and via `assert_not_duplicate_before_drafting` (raising `DuplicateTopicError`) before article drafting, always scoped by `clinic_id`.
-- **Strict Quality Gates:** All changes pass `pytest` (53 passed), `ruff check`, `ruff format --check`, and strict `mypy`.
+- **Strict Quality Gates:** All changes pass `pytest` (58 passed, 1 skipped live `@pytest.mark.e2e` test), `ruff check`, `ruff format --check`, and strict `mypy`.
 
 ---
 
 ## Known Issues & Unfinished Work
 
 - **Known Issue:** `scripts/migrate.ps1` sets `$ErrorActionPreference = "Stop"`, causing PowerShell to throw a `NativeCommandError` when Alembic writes `INFO` logs to `stderr`. Workaround: run `uv run alembic upgrade head` directly.
-- **Unfinished:** Drafting & fact-checking (`drafting/`, `verify/`), WhatsApp preview/HOLD (`whatsapp/`), PHP bridge & publishing (`publish/`, `bridge/`), FastAPI endpoints beyond `/health`, and end-to-end integration tests.
+- **Unfinished:** Fact-checking (`verify/`), WhatsApp preview/HOLD (`whatsapp/`), PHP bridge & publishing (`publish/`, `bridge/`), FastAPI endpoints beyond `/health`, and end-to-end integration tests.

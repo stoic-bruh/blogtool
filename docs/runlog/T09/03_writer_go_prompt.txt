@@ -1,0 +1,26 @@
+Approved with these answers to your 5 questions. Now write the tests and the code, following the output format exactly. Every file complete, path on its own line above each code block, then the commands to run.
+
+1. Persistence & lifecycle:
+   - Wire in `assert_not_duplicate_before_drafting(session, clinic_id, title=plan_item.topic, primary_keyword=plan_item.primary_keyword, summary=plan_item.reasoning, embedder=embedder, config_path=config_path)` before drafting.
+   - Retrieve approved chunks with `sources.retrieve(profile.effective_niche, f"{plan_item.topic} {plan_item.primary_keyword}", k=source_k, session=session, clinic_id=clinic_id, embedder=embedder, config_path=config_path)`.
+   - Create `Post` via `PostRepository(session).create(clinic_id, plan_item_id=plan_item.id, status=PostStatus.DRAFTING, ...)` -> run brief -> outline -> draft -> transition to `PostStatus.DRAFTED`, update all explicit `Post` fields (`title`, `slug`, `meta_description`, `h1`, `summary`, `sections`, `faqs`, `internal_links`, `cta`, `claims`), and save a `PostVersionRepository(session).create_snapshot(clinic_id, post_id=post.id, version=post.version, content=draft.model_dump(mode="json"))`.
+   - Return `DraftResult(post_id=post.id, status=post.status, draft=draft)`.
+
+2. Entry-point inputs:
+   - `generate_article_draft(session: Session, clinic_id: UUID, plan_item_id: UUID, *, embedder: EmbeddingProvider | None = None, llm_provider: LLMProvider | None = None, config_path: Path | None = None, source_k: int = 6) -> DraftResult`
+   - Load `PlanItem` via `PlanItemRepository(session).get_by_id(clinic_id, plan_item_id)` and `ClinicProfile` via `ClinicRepository(session).get_profile(clinic_id)`.
+
+3. Model task key:
+   - Use `task="article_drafting"` (already in `config/models.yaml`) for all 3 steps (`brief`, `outline`, `draft`) via `llm.call("article_drafting", messages, schema, session=session, clinic_id=clinic_id, provider_override=llm_provider, config_path=config_path)`.
+   - Note: `llm.FakeLLMProvider` returns a single fixed payload, so in `tests/test_drafting.py` define a small sequence-based `LLMProvider` test helper (implementing `generate(*, config, messages, schema) -> ProviderResponse`) that returns `ArticleBrief`, then `ArticleOutline`, then `ArticleDraft`.
+
+4. Zero retrieved sources:
+   - Raise `InsufficientSourcesError` (subclass of `ValueError`) if `retrieve(...)` returns `[]` — never draft without approved sources.
+   - Also validate post-generation that every clinical claim's `source_chunk_id` is in `{chunk.chunk_id for chunk in retrieved_chunks}` (raise `InvalidClaimSourceError(ValueError)` if any claim references an unknown/unapproved `chunk_id`).
+
+5. Live test gating:
+   - Gate the live test in `tests/test_drafting.py` with `@pytest.mark.e2e` and skip unless `os.environ.get("RUN_LIVE_TESTS") == "1"` and `os.environ.get("OPENAI_API_KEY")` is set.
+   - Use shared `db_session` fixture from `tests/conftest.py` (do NOT define a local `db_session` fixture).
+   - Note on `Post` columns: `cta` is `JSONB` (`dict[str, Any]`, e.g. `{"text": ..., "action_url": ...}`), `sections` is `list[dict[str, Any]]`, `faqs` is `list[dict[str, Any]]`, `internal_links` is `list[dict[str, Any]]`, `claims` is `list[dict[str, Any]]`.
+
+Reminder: Python 3.12, `mypy --strict`, `ruff check .`, `ruff format --check .`. Give every file in full, path on its own line above each code block.

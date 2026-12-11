@@ -1,0 +1,20 @@
+The operator ran the commands. 56 passed, 1 skipped (live test), 2 failed in `tests/test_drafting.py`, plus 3 `mypy` errors and 6 `E501` line-length errors:
+
+1. `PostVersionRepository.create_snapshot` signature (`app/db/repositories.py`):
+   `create_snapshot(clinic_id, *, post_id, version, snapshot: dict[str, Any], reason: str) -> PostVersion`
+   (Column on `PostVersion` is `snapshot`, NOT `content`!)
+   - Fix `drafting/generator.py:189`: pass `snapshot=draft_payload, reason="initial_draft"` (instead of `content=draft_payload`).
+   - Fix `tests/test_drafting.py:447`: assert `versions[0].snapshot["slug"] == result.draft.slug` (instead of `versions[0].content`).
+
+2. `MissingClinicProfileError` ordering (`drafting/generator.py`):
+   - `test_generate_article_draft_enforces_tenant_scoping_and_duplicates` failed at line 514 (`generate_article_draft(db_session, uuid4(), plan_item_a.id, ...)` raised `MissingPlanItemError` instead of `MissingClinicProfileError` because `PlanItemRepository.get_by_id` ran before `ClinicRepository.get_profile`).
+   - Fix `drafting/generator.py`: check `profile = ClinicRepository(session).get_profile(clinic_id)` FIRST, then `plan_item = PlanItemRepository(session).get_by_id(clinic_id, plan_item_id)`.
+
+3. `mypy` redundant cast (`drafting/generator.py:92`):
+   - `error: Redundant cast to "TModel" [redundant-cast]` -> use `return schema.model_validate(result)` without `cast`.
+
+4. `ruff check .` (`E501` > 100 chars):
+   - `drafting/prompts.py`: wrap lines 13, 15, 16, 17, 18 in `CLINICAL_SYSTEM_RULES` to <= 100 chars.
+   - `tests/test_drafting.py:340`: wrap `meta_description` string literal in `test_article_draft_schema_enforces_lengths_slug_and_summary` to <= 100 chars.
+
+Find the root cause first and state it in two lines. Then give the minimum fix as complete files (`drafting/generator.py`, `drafting/prompts.py`, `tests/test_drafting.py`), in the same output format, plus the commands to re-run.
