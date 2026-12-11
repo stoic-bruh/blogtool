@@ -1,0 +1,13 @@
+The operator ran the commands and calibrated the cosine similarities on the actual `tests/test_duplicates.py` examples under `FakeEmbeddingProvider`:
+- Near-dup 1 (Dental Implants): `0.7153` vs Distinct 1 (Pediatric Asthma): `0.0772`
+- Near-dup 2 (Root Canal): `0.6647` vs Distinct 2 (Physical Therapy): `0.0927`
+
+Real errors from the run:
+1. `uv run pytest -v`: 51 passed, 2 failed (`test_find_duplicate_posts_flags_near_duplicates_and_allows_distinct` and `test_assert_not_duplicate_before_drafting_raises_and_passes`) because `0.82` is above `0.7153` and `0.6647`. Lowering `duplicate_detection.similarity_threshold` in `config/models.yaml` (and `DEFAULT_SIMILARITY_THRESHOLD` + test assertions) to `0.60` flags both near-duplicates (`0.7153 >= 0.60`, `0.6647 >= 0.60`) while keeping a wide margin above distinct topics (`0.0772`, `0.0927`).
+2. `uv run mypy`: 1 error in `planning/duplicates.py:137`:
+   `error: Redundant cast to "str"  [redundant-cast]` (`post.title` is already `str`, so use `title=post.title` without `cast`).
+3. `uv run ruff check .`:
+   - `alembic/versions/0002_post_embedding.py`: I001 import sort (`from alembic import op` after `from pgvector.sqlalchemy import Vector`, or `ruff check --fix`).
+   - `tests/test_duplicates.py`: 3 E501 lines (> 100 chars on lines 146, 219, 230).
+
+Find the root cause first and state it in two lines. Then give the minimum fix as complete files (`planning/duplicates.py`, `alembic/versions/0002_post_embedding.py`, `tests/test_duplicates.py`, and the `duplicate_detection` threshold `0.60` in `config/models.yaml`), in the same output format, plus the commands to re-run.

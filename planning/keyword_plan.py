@@ -19,6 +19,8 @@ from app.db.repositories import (
     PostRepository,
 )
 from planning.dataforseo import DataForSEOClient, KeywordIdea, SerpResult
+from planning.duplicates import find_duplicate_posts
+from sources.embeddings import EmbeddingProvider
 
 MONTH_PATTERN = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 
@@ -288,6 +290,7 @@ def generate_keyword_plan(
     serp_top_n: int = 10,
     keyword_idea_limit: int = 50,
     llm_provider: Any | None = None,
+    embedder: EmbeddingProvider | None = None,
     config_path: Path | None = None,
 ) -> KeywordPlanResult:
     """Generate and persist a tenant-scoped monthly keyword plan for a clinic."""
@@ -357,8 +360,33 @@ def generate_keyword_plan(
         llm_output.topics,
         existing_normalized=existing_normalized,
         existing_slugs=existing_slugs,
-        target_count=target_count,
+        target_count=target_count
+        if not PostRepository(session).has_embeddings(clinic_id)
+        else len(llm_output.topics),
     )
+
+    if embedder is not None or PostRepository(session).has_embeddings(clinic_id):
+        semantically_unique: list[TopicCandidate] = []
+        for candidate in selected_topics:
+            matches = find_duplicate_posts(
+                session,
+                clinic_id,
+                title=candidate.topic,
+                primary_keyword=candidate.primary_keyword,
+                summary=candidate.reason,
+                embedder=embedder,
+                config_path=config_path,
+            )
+            if matches:
+                skipped_duplicates.append(candidate.topic)
+                continue
+            semantically_unique.append(candidate)
+            if len(semantically_unique) == target_count:
+                break
+        selected_topics = semantically_unique
+    else:
+        selected_topics = selected_topics[:target_count]
+
     if len(selected_topics) < target_count:
         raise ValueError(
             f"Expected {target_count} distinct non-duplicate topics, "

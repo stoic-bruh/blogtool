@@ -237,6 +237,9 @@ class Post(Base):
     claims: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False, default=list)
     scorecard: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
     public_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
+    embedding: Mapped[list[float] | None] = mapped_column(
+        Vector(EMBEDDING_DIMENSIONS), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

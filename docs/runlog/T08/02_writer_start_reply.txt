@@ -1,0 +1,18 @@
+### Task Restatement
+Build duplicate detection for health clinic topics and articles by generating embeddings from title, primary keyword, and summary.
+Query Postgres with pgvector cosine similarity scoped by clinic to flag near-duplicates against a configured threshold.
+Run this check during topic planning and again right before article drafting begins.
+Ensure clearly distinct topics pass while near-duplicates are caught across existing posts and planned items.
+Calibrate the similarity threshold empirically on realistic clinic topic examples rather than picking an arbitrary number.
+
+### Files to Create or Change
+- config/models.yaml
+- app/db/models.py + alembic/versions/0002_post_embedding.py
+- planning/duplicates.py + planning/keyword_plan.py + planning/__init__.py
+- tests/test_duplicates.py
+
+### Questions & Assumptions
+1. Planned topics vs. Post rows
+2. Drafting entry point & behavior on duplicate
+3. Embedding text format & FakeEmbeddingProvider
+4. Tenant isolation & config location

@@ -725,6 +725,49 @@ class PostRepository:
             )
         return post
 
+    def has_embeddings(self, clinic_id: uuid.UUID) -> bool:
+        stmt = (
+            select(Post.id).where(Post.clinic_id == clinic_id, Post.embedding.is_not(None)).limit(1)
+        )
+        return self._session.scalars(stmt).first() is not None
+
+    def set_embedding(
+        self,
+        clinic_id: uuid.UUID,
+        post_id: uuid.UUID,
+        embedding: list[float],
+    ) -> Post:
+        post = self.get_by_id(clinic_id, post_id)
+        if post is None:
+            raise LookupError(f"Post {post_id} not found for clinic {clinic_id}")
+        post.embedding = embedding
+        self._session.flush()
+        return post
+
+    def find_similar_posts(
+        self,
+        clinic_id: uuid.UUID,
+        query_embedding: list[float],
+        *,
+        min_similarity: float,
+        limit: int = 5,
+    ) -> list[tuple[Post, float]]:
+        similarity_expr = (1.0 - Post.embedding.cosine_distance(query_embedding)).label(
+            "similarity"
+        )
+        stmt = (
+            select(Post, similarity_expr)
+            .where(
+                Post.clinic_id == clinic_id,
+                Post.embedding.is_not(None),
+                similarity_expr >= min_similarity,
+            )
+            .order_by(Post.embedding.cosine_distance(query_embedding).asc())
+            .limit(limit)
+        )
+        rows = self._session.execute(stmt).all()
+        return [(cast(Post, post), float(cast(Any, sim))) for post, sim in rows]
+
 
 class PostVersionRepository:
     """Tenant-scoped repository for post version snapshots."""

@@ -26,3 +26,6 @@ embeddings:
   provider: openai
   model: text-embedding-3-small
   dimensions: 1536
+
+duplicate_detection:
+  similarity_threshold: 0.60

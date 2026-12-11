@@ -9,6 +9,15 @@ from planning.dataforseo import (
     KeywordIdea,
     SerpResult,
 )
+from planning.duplicates import (
+    DuplicateMatch,
+    DuplicateTopicError,
+    assert_not_duplicate_before_drafting,
+    build_duplicate_embedding_text,
+    embed_post_text,
+    find_duplicate_posts,
+    load_duplicate_threshold,
+)
 from planning.keyword_plan import (
     KeywordPlanResult,
     PlannedTopic,
@@ -24,6 +33,8 @@ __all__ = [
     "DataForSEOConfigError",
     "DataForSEOError",
     "DataForSEOTransportError",
+    "DuplicateMatch",
+    "DuplicateTopicError",
     "FakeDataForSEOClient",
     "HttpDataForSEOClient",
     "KeywordIdea",
@@ -32,6 +43,11 @@ __all__ = [
     "SerpResult",
     "TopicCandidate",
     "TopicPlanLLMOutput",
+    "assert_not_duplicate_before_drafting",
+    "build_duplicate_embedding_text",
+    "embed_post_text",
+    "find_duplicate_posts",
     "format_plan_item_reasoning",
     "generate_keyword_plan",
+    "load_duplicate_threshold",
 ]

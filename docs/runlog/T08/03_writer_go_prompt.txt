@@ -1,0 +1,36 @@
+Approved with these verified answers. Now write the tests and the code, following the output format exactly. Every file complete, path on its own line above each code block, then the commands to run.
+
+1. DB Schema & Migration:
+   - Add `embedding: Mapped[list[float] | None] = mapped_column(Vector(EMBEDDING_DIMENSIONS), nullable=True)` to `Post` in `app/db/models.py` (keep all other columns and models unchanged).
+   - Create Alembic migration `alembic/versions/0002_post_embedding.py` (`down_revision = "0001_initial_schema"`, `revision = "0002_post_embedding"`) that adds `posts.embedding` (`pgvector.sqlalchemy.Vector(1536)`, nullable=True) in `upgrade()` and drops it in `downgrade()`.
+   - Update `PostRepository` in `app/db/repositories.py` (or add a method `find_similar_posts(clinic_id, query_embedding, *, min_similarity, limit=5) -> list[tuple[Post, float]]` and `set_embedding(clinic_id, post_id, embedding) -> Post`, using `1.0 - Post.embedding.cosine_distance(query_embedding)` filtered strictly by `Post.clinic_id == clinic_id` and `Post.embedding.is_not(None)`). Note: give ONLY the updated `Post` column / `PostRepository` additions or full `app/db/models.py` + `PostRepository` section clearly so we don't drop any other models/repositories.
+
+2. Threshold Calibration & Config (`config/models.yaml`):
+   - Measured with `FakeEmbeddingProvider` on real clinic examples:
+     - Near-duplicates: `0.9003` ("Dental Implants in Austin" vs "Complete Guide to Dental Implants in Austin") and `0.8672` ("7 Early Warning Signs You Might Need a Root Canal" vs "Warning Signs You Might Need Root Canal Therapy").
+     - Distinct topics: `0.3077` and `0.2580`.
+   - Set `duplicate_detection.similarity_threshold: 0.82` in `config/models.yaml` (preserving existing `default_monthly_spend_cap_usd`, `tasks`, and `embeddings` sections).
+
+3. Module Placement & Integration (`planning/duplicates.py`, `planning/keyword_plan.py`, `planning/__init__.py`):
+   - Create `planning/duplicates.py` with:
+     - `DuplicateMatch` (Pydantic model: `post_id: UUID`, `title: str`, `similarity: float`)
+     - `DuplicateTopicError(ValueError)` (carries `matches: list[DuplicateMatch]`)
+     - `load_duplicate_threshold(config_path: Path | str | None = None) -> float`
+     - `build_duplicate_embedding_text(*, title: str, primary_keyword: str, summary: str = "") -> str` (concatenates labeled `Title: ...`, `Keyword: ...`, `Summary: ...`)
+     - `embed_post_text(*, title: str, primary_keyword: str, summary: str = "", embedder: EmbeddingProvider | None = None, config_path: Path | str | None = None) -> list[float]`
+     - `find_duplicate_posts(session: Session, clinic_id: UUID, *, title: str, primary_keyword: str, summary: str = "", embedder: EmbeddingProvider | None = None, threshold: float | None = None, config_path: Path | str | None = None) -> list[DuplicateMatch]`
+     - `assert_not_duplicate_before_drafting(session: Session, clinic_id: UUID, *, title: str, primary_keyword: str, summary: str = "", embedder: EmbeddingProvider | None = None, threshold: float | None = None, config_path: Path | str | None = None) -> None` (raises `DuplicateTopicError` if any match >= threshold — Task 9's drafting module will call this directly).
+   - Integrate into `planning/keyword_plan.py`:
+     - Accept optional `embedder: EmbeddingProvider | None = None` on `generate_keyword_plan(...)` (defaulting to `FakeEmbeddingProvider()` only if `embedder is None`? Wait: default `embedder: EmbeddingProvider | None = None`; if `embedder is None` and there are existing posts with embeddings, build from `build_embedding_provider(config_path)` or if no existing posts have embeddings, skip embedding calls so existing `test_keyword_plan.py` tests without `OPENAI_API_KEY` continue to pass!).
+     - When existing `Post` rows for `clinic_id` have `embedding` populated, check each candidate topic (`title=candidate.topic, primary_keyword=candidate.primary_keyword, summary=candidate.reason`) via `find_duplicate_posts` and skip near-duplicates just like exact duplicates.
+   - Re-export new symbols in `planning/__init__.py`.
+
+4. Tests (`tests/test_duplicates.py`):
+   - Use shared `db_session` fixture from `tests/conftest.py` (do NOT define a local `db_session` fixture).
+   - Test threshold calibration & near-duplicate flagging vs clearly different topics against real Postgres + pgvector.
+   - Test `assert_not_duplicate_before_drafting` raising `DuplicateTopicError` for near-duplicate and passing for distinct topic.
+   - Test `generate_keyword_plan` skipping semantic near-duplicates of existing embedded posts.
+   - Test tenant isolation (`clinic_a` embedded post does not block `clinic_b`).
+   - Test `load_duplicate_threshold` reading from `config/models.yaml`.
+
+Reminder: Python 3.12, `mypy --strict`, `ruff check .`, `ruff format --check .`, existing `tests/test_migrations.py` (`upgrade -> downgrade -> reupgrade`) must also pass!
