@@ -1,0 +1,14 @@
+Approved. Answers to your questions:
+
+1. **LLM & Embedding Mode:** Support `--offline` (deterministic seeded/fake providers for offline/CI runs without API keys) and live mode when `OPENAI_API_KEY` + `GEMINI_API_KEY` are set (defaulting to live if keys are present, or `--offline` if requested; in tests pass deterministic providers directly).
+2. **Database Persistence & Cleanup:** Use `DATABASE_URL` (and allow passing `session` to the Python runner for transactional tests). Persist sample clinics, approved sources, plans, and posts scoped by `clinic_id`.
+3. **Sample Clinics & Niches:** No pre-seeded clinic fixtures exist in the repo — construct deterministic sample clinics and approved source chunks across physiotherapy and dental niches (e.g., `physiotherapy` and `dental`) so `generate_article_draft` has real approved sources.
+4. **Baseline Article Generation:** Generate the baseline via `llm.call("article_drafting", ...)` using a single plain prompt with no sources and no clinic editorial rules. Display it side by side with the pipeline article and its scorecard.
+5. **Blind Review CSV & Manifest:** Randomize A/B placement per item (saving the unblinding map in a separate `blind_key.json` / `manifest.json`), and include blank reviewer columns in `review_scores.csv` (`clinical_accuracy_1_5`, `clarity_1_5`, `local_relevance_1_5`, `safety_1_5`, `preferred_ab`, `pass_fail`, `reviewer_notes`).
+6. **Output Folder & Overwrites:** Default to `eval_reports/run_<timestamp>` (with `--out` / `--output-dir` override), using `mkdir(parents=True, exist_ok=True)`. Register `eval = "eval.cli:main"` in `pyproject.toml` with no new external dependencies.
+
+Important interface note for wiring `drafting` -> `verify`:
+- `generate_article_draft(session, clinic_id, plan_item_id, *, embedder=..., llm_provider=..., config_path=..., source_k=6)` returns `DraftResult` (`post_id`, `draft: ArticleDraft`, `retrieved_chunks`, `version`).
+- `verify_and_gate_article` expects `DraftLike` (`title`, `disclaimer`, `sections: list[dict[str, str]]` with `"heading"` and `"body"`, and `.to_text() -> str`), so adapt `DraftResult.draft` (including `required_disclaimer` from `load_quality_gate_config()`) before calling `verify_and_gate_article`.
+
+Now write the tests and the code, following the output format exactly. Every file complete, path on its own line above each code block, then the commands to run. Remember: Python 3.12, typed, small functions, tests first asserting real behaviour, every tenant query includes `clinic_id`, and `ruff check .`, `ruff format --check .`, `mypy`, and `pytest` must pass.

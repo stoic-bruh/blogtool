@@ -18,6 +18,7 @@ dependencies = [
 
 [project.scripts]
 sources = "sources.cli:main"
+eval = "eval.cli:main"
 
 [dependency-groups]
 dev = [
@@ -54,6 +55,7 @@ files = [
     "planning",
     "drafting",
     "verify",
+    "eval",
     "publish",
     "whatsapp",
     "tests",

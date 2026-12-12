@@ -1,0 +1,9 @@
+Task 11 mechanical alignments (per AGENTS.md):
+1. `eval/runner.py`:
+   - Imported `DraftResult` from `drafting.schemas` (not `drafting.generator`), used `DraftSection.h2` (not `.heading`), and retrieved `source_chunks` via `sources.retriever.retrieve(...)` for `verify_and_gate_article`.
+   - Implemented `OfflineEvalEmbeddingProvider.dimensions` as a `@property` to satisfy `EmbeddingProvider` Protocol cleanly.
+   - Passed `raw_json=json.dumps(raw_obj)` (`str`) to `ProviderResponse`, and aligned `OfflineEvalLLMProvider` JSON payloads with `ArticleBrief`, `ArticleOutline`, `ArticleDraft`, `ClaimExtractionResult`, `ClaimVerificationResult`, and `SectionRegenResult` schemas.
+   - Replaced `OpenAIEmbeddingProvider()` with `build_embedding_provider(config_path=config_path)`.
+   - Replaced `clinic_repo.list_all()` with `select(Clinic).where(Clinic.name == tpl["name"])` and aligned `ClinicProfileCreate(...)` fields with `app/clinic_profile.py`.
+   - Read `post.status` directly as `str` (since `Post.status` is `Mapped[str]`).
+2. `tests/test_eval.py`: Wrapped docstring line <= 100 chars.

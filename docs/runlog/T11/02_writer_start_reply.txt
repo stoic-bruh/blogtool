@@ -1,0 +1,28 @@
+Task Restatement (5 Lines)
+Build a quality evaluation CLI (eval run --n 10) that generates sample clinic articles and writes a structured report folder.
+Each generated item includes an HTML preview, its verification scorecard, and a single-prompt no-source baseline article side by side.
+The report folder also includes a CSV with blank columns so a blind clinician reviewer can score outputs.
+This serves as the go/no-go quality checkpoint reviewed by a physiotherapist or dentist.
+Tests must be written first from the "Done when" criteria and assert real behavior without mocking the subject under test.
+
+Planned Files to Create or Change
+Create eval/__init__.py: Package exports and public interfaces for the evaluation harness.
+Create eval/__main__.py: Enables python -m eval ... execution alongside the CLI entrypoint.
+Create eval/cli.py: Implements the eval run --n 10 CLI (plus report output directory/mode options as needed).
+Create eval/runner.py: Orchestrates sample clinic setup/fixtures, source-backed draft + verification pipeline execution, baseline single-prompt generation, HTML/CSV report rendering, and blind-review mapping/manifesting.
+Create tests/test_eval.py: Tests written first covering eval run --n 10 report generation, HTML/scorecard/baseline side-by-side output, CSV blank reviewer columns, and tenant/clinic isolation.
+Modify pyproject.toml (if needed): Register an eval console script entrypoint (eval = "eval.cli:main"), matching sources = "sources.cli:main".
+
+Questions
+LLM & Embedding Mode in eval run: Should eval run --n 10 default to offline/deterministic providers (FakeLLMProvider / FakeEmbeddingProvider / synthetic or seeded DB data) when live API keys are absent, or call live providers (OpenAIProvider / GeminiProvider / Postgres) by default and require explicit flags (e.g., --fake or --live)?
+Database Persistence & Cleanup: Should eval run write sample clinics, sources, plans, and posts into the configured Postgres database (and leave them or clean them up), or run against a dedicated/temporary schema or DB?
+Sample Clinics & Niches: Are there existing sample clinic seed fixtures or source documents in the repo, or should eval construct deterministic sample clinics across physiotherapy and dental niches (and ingest sample source chunks so generate_article_draft has approved sources)?
+Baseline Article Generation: Should the "baseline article from a single plain prompt with no sources" call llm.call(...) using a task/model from config/models.yaml (e.g., article_drafting or a dedicated baseline prompt/task) without source chunks, and should it also be run through verify_and_gate_article for comparison or left unverified?
+Blind Review Columns & Order: Which blank CSV columns should be included for the blind reviewer (e.g., item_id, variant_a_source, variant_b_source or randomized blind labels so the reviewer does not know which side is system vs. baseline until unblinded, plus blank score columns like clinical_accuracy_1_5, clarity_1_5, safety_1_5, pass_fail, notes), and should a separate key/manifest file map blind IDs back to clinic/variant?
+Output Folder Path & Overwrites: Should the default report folder be a timestamped directory under e.g. eval_reports/run_<timestamp> (or a fixed path like eval_report/), and how should existing output folders be handled?
+
+Assumptions
+CLI Invocation: Both uv run eval run --n 10 (via a pyproject.toml script entrypoint) and uv run python -m eval run --n 10 will be supported, with --n defaulting to 10.
+Multi-Tenant Isolation: Every database query or record created for sample clinics during evaluation will carry a valid clinic_id and respect PostStatus / repository contracts in app/db/repositories.py.
+Existing Pipeline Reuse: The harness will reuse drafting.generator.generate_article_draft and verify.verifier.verify_and_gate_article rather than reimplementing drafting or verification logic.
+No New Dependencies Unless Approved: Only standard library modules and packages already in pyproject.toml (pydantic, sqlalchemy, pyyaml, etc.) will be used unless you approve adding a package.

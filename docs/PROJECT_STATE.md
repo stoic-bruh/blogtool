@@ -1,7 +1,7 @@
 # PROJECT_STATE.md
 
-**Current Milestone:** Task 10 (Claim Verifier and Quality Gate) Complete
-**Verification Status:** All checks passing — `pytest` (65 passed, 1 skipped live `@pytest.mark.e2e` test gated by `RUN_LIVE_TESTS=1` + `OPENAI_API_KEY`), `ruff check`, `ruff format --check`, and strict `mypy` (48 source files).
+**Current Milestone:** Task 11 (Quality Test Harness) Complete
+**Verification Status:** All checks passing — `pytest` (68 passed, 1 skipped live `@pytest.mark.e2e` test gated by `RUN_LIVE_TESTS=1` + `OPENAI_API_KEY`), `ruff check`, `ruff format --check`, and strict `mypy` (53 source files).
 
 ---
 
@@ -17,6 +17,7 @@
 - **Task 8 — Duplicate Detection:** Added `posts.embedding` (`Vector(1536)`) via `0002_post_embedding` migration, calibrated `duplicate_detection.similarity_threshold: 0.60` in `config/models.yaml`, added `planning/duplicates.py` (`find_duplicate_posts`, `assert_not_duplicate_before_drafting`), and integrated semantic duplicate filtering into `generate_keyword_plan`.
 - **Task 9 — Draft Generator:** Implemented 3-step article drafting (`drafting/schemas.py`, `drafting/prompts.py`, `drafting/generator.py`) with clinic profile + pgvector source retrieval, brief -> outline -> draft JSON generation via `llm.call("article_drafting", ...)`, strict claim-to-source-chunk validation, `Post` creation/transition (`DRAFTING` -> `DRAFTED`), and `PostVersion` (`initial_draft`) snapshotting.
 - **Task 10 — Claim Verifier & Quality Gate:** Implemented cross-family claim extraction & verification (`verify/schemas.py`, `verify/prompts.py`, `verify/rules.py`, `verify/verifier.py`) with XML prompt-injection fencing, deterministic rule checks (dosage, banned phrases, clinic avoid list, required disclaimer, raw URL & citation allowlist, ungrounded statistics, Flesch readability, word bounds, clinic details, duplicate similarity threshold), single-pass section regeneration, and `PostStatus.CHECKING` -> `APPROVED` / `HELD_FOR_REVIEW` + `PostVersion` persistence (`config/models.yaml` `quality_gate:`).
+- **Task 11 — Quality Test Harness:** Implemented `eval run --n 10` (`eval/cli.py`, `eval/runner.py`, `eval/__main__.py`) seeding sample physiotherapy and dental clinics with approved sources, running `generate_article_draft` + `verify_and_gate_article`, generating a no-source single-prompt baseline, rendering side-by-side HTML previews with verification scorecards, and writing a blind `review_scores.csv` + `blind_key.json` + `summary.json`.
 
 ---
 
@@ -46,6 +47,11 @@
 │   ├── generator.py
 │   ├── prompts.py
 │   └── schemas.py
+├── eval/
+│   ├── __init__.py
+│   ├── __main__.py
+│   ├── cli.py
+│   └── runner.py
 ├── llm/
 │   ├── __init__.py
 │   ├── client.py
@@ -69,11 +75,12 @@
 │   ├── test_dataforseo.py      # 5 tests (Task 7)
 │   ├── test_drafting.py        # 5 tests + 1 gated e2e live test (Task 9)
 │   ├── test_duplicates.py      # 5 tests (Task 8)
+│   ├── test_eval.py            # 3 tests (Task 11)
 │   ├── test_keyword_plan.py    # 5 tests (Task 7)
 │   ├── test_llm.py             # 4 tests (Task 4)
 │   ├── test_sources.py         # 13 tests (Task 6)
 │   ├── test_verify.py          # 7 tests (Task 10)
-│   └── ...                     # 14 tests (Tasks 1–3; 66 tests total)
+│   └── ...                     # 14 tests (Tasks 1–3; 69 tests total)
 ├── verify/
 │   ├── __init__.py
 │   ├── prompts.py
@@ -91,7 +98,7 @@
 ## Dependencies
 
 - Runtime (`pyproject.toml`, `uv.lock`): `alembic`, `fastapi`, `pgvector`, `psycopg[binary]`, `pydantic`, `sqlalchemy`, `uvicorn`, `pyyaml>=6.0.4`, `openai>=3.66.0`, `google-genai>=3.9.0` (with `cryptography>=51.0.1` installed in `.venv`).
-- Script entrypoint (`pyproject.toml`): `[project.scripts] sources = "sources.cli:main"`.
+- Script entrypoint (`pyproject.toml`): `[project.scripts] sources = "sources.cli:main"`, `eval = "eval.cli:main"`.
 - Dev: `httpx`, `mypy`, `pytest`, `ruff`, `types-pyyaml`.
 
 ---
@@ -123,6 +130,11 @@
 - `verify/verifier.py`: `VerificationError`, `CrossFamilyModelError`, `VerificationReport`, `assert_cross_family_models`, `load_quality_gate_config`, `verify_and_gate_article`
 - `verify/__init__.py`: re-exports public symbols from `verify.schemas`, `verify.rules`, and `verify.verifier`.
 
+### `eval/`
+- `eval/cli.py`, `eval/__main__.py`: `eval run --n 10 [--offline] [--out DIR] [--config PATH]` CLI (`build_parser`, `main`)
+- `eval/runner.py`: `REVIEW_CSV_COLUMNS`, `BaselineArticle`, `BlindAssignment`, `EvalItemResult`, `EvalRunReport`, `DraftAdapter`, `OfflineEvalEmbeddingProvider`, `OfflineEvalLLMProvider`, `run_evaluation`
+- `eval/__init__.py`: re-exports public symbols from `eval.runner`.
+
 ### `planning/`
 - `planning/dataforseo.py`: `DataForSEOClient`, `HttpDataForSEOClient`, `FakeDataForSEOClient`, `KeywordIdea`, `SerpResult`, errors
 - `planning/duplicates.py`: `DuplicateMatch`, `DuplicateTopicError`, `load_duplicate_threshold`, `build_duplicate_embedding_text`, `embed_post_text`, `find_duplicate_posts`, `assert_not_duplicate_before_drafting`
@@ -152,7 +164,7 @@
 
 - **Calibrated pgvector Duplicate Threshold (`0.60`):** Measured cosine similarity under `FakeEmbeddingProvider` on realistic clinic near-duplicates (`0.6647`–`0.7153`) vs. distinct topics (`0.0772`–`0.0927`) and configured `duplicate_detection.similarity_threshold: 0.60` in `config/models.yaml`.
 - **Two-Stage Duplicate Enforcement:** Semantic duplicate checks run during `generate_keyword_plan` (skipping near-duplicates) and via `assert_not_duplicate_before_drafting` (raising `DuplicateTopicError`) before article drafting, always scoped by `clinic_id`.
-- **Strict Quality Gates:** All changes pass `pytest` (65 passed, 1 skipped live `@pytest.mark.e2e` test), `ruff check`, `ruff format --check`, and strict `mypy`.
+- **Strict Quality Gates:** All changes pass `pytest` (68 passed, 1 skipped live `@pytest.mark.e2e` test), `ruff check`, `ruff format --check`, and strict `mypy`.
 
 ---
 

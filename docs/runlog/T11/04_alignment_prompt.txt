@@ -1,0 +1,23 @@
+Before applying the files, several interfaces in `pyproject.toml`, `eval/runner.py`, and `tests/test_eval.py` do not match the existing repository code:
+
+1. **`pyproject.toml`**: Keep ALL existing dependency pins, `[tool.pytest.ini_options] pythonpath = ["."]`, `[tool.ruff.lint] select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]`, and `[tool.mypy] files = [...]` — only add `eval = "eval.cli:main"` under `[project.scripts]` and `"eval"` to `[tool.mypy] files`.
+2. **`llm/client.py` & `llm/providers.py`**:
+   - There is NO `LLMClient` or `LLMResponse` in the repo.
+   - Use `llm.client.call(task, messages, schema, *, session=session, clinic_id=clinic_id, provider_override=..., config_path=...)` and `llm.client.load_models_config(config_path)`.
+   - `LLMProvider` (`llm/providers.py`) has `generate(self, *, config: TaskModelConfig, messages: Sequence[Mapping[str, Any]], schema: type[BaseModel] | dict[str, Any]) -> ProviderResponse(raw_json=..., input_tokens=..., output_tokens=...)` (NOT `.complete(...)`). Also give `OfflineEvalLLMProvider` `provider_name = "openai"` / `"gemini"` (or pass separate `draft_provider` with `provider_name="openai", model_name="gpt-4o"` and `fact_provider` with `provider_name="gemini", model_name="gemini-2.5-flash"` so `assert_cross_family_models` passes without needing to write `offline_eval_models.yaml`).
+   - For the baseline article, define a `BaselineArticle(BaseModel)` (`title: str`, `body: str`) and call `llm.call("article_drafting", [{"role": "user", "content": ...}], BaselineArticle, session=session, clinic_id=clinic_id, provider_override=..., config_path=...)`.
+3. **`sources/embeddings.py`**: `EmbeddingProvider` requires `dimensions: int`, `embed_texts(self, texts: Sequence[str]) -> list[list[float]]`, and `embed_query(self, query: str) -> list[float]`. You can use `FakeEmbeddingProvider` from `sources.embeddings` or implement `embed_query` + `dimensions` on `OfflineEvalEmbeddingProvider`.
+4. **`app/clinic_profile.py` & `app/db/repositories.py`**:
+   - Create clinics via `ClinicRepository(session).create_with_profile(ClinicProfileCreate(...), encryption_key=...)` (`common_patient_questions` must have exactly 5 items; `bridge_secret` is `SecretStr`).
+   - `SourceDocument` columns: `(clinic_id=clinic.id, niche=..., url=..., title=..., publisher=..., license_note=..., approved=True, added_by="eval")` (no `content_hash` or `approved_at`).
+   - `SourceChunk` columns: `(document_id=doc.id, chunk_index=0, text=..., embedding=...)` (no `clinic_id`, `source_document_id`, `content`, or `token_count`).
+   - `ContentPlanRepository(session)` uses `list_for_clinic(clinic_id)` and `create(clinic_id, month=...)`.
+   - `PlanItemRepository(session)` uses `list_for_plan(clinic_id, content_plan_id)` and `create(clinic_id, content_plan_id=..., topic=..., primary_keyword=..., secondary_keywords=..., intent=...)`.
+5. **`drafting` & `verify`**:
+   - `DraftSection` has `.heading` and `.body_markdown` (not `.body`).
+   - `load_quality_gate_config(config_path)` returns a `dict[str, Any]` (`gate_cfg.get("required_disclaimer", "")`).
+   - `verify_and_gate_article(clinic_id=clinic.id, post_id=draft_result.post_id, draft=adapted_draft, source_chunks=draft_result.retrieved_chunks, session=session, config_path=..., draft_provider=..., fact_provider=...) -> VerificationReport` handles `DRAFTED -> CHECKING -> APPROVED | HELD_FOR_REVIEW` and `run_rule_checks` internally — do NOT manually set `post.status = PostStatus.CHECKING` before calling it.
+   - `VerificationReport` has `.decision` (`FactCheckDecision`) and `.scorecard` (`QualityScorecard` with `.support_rate`, `.total_claims`, `.supported_claims`, `.contradicted_claims`, `.flags`, `.reject_reasons`, `.readability_score`, `.word_count`, `.clinic_details_present`, `.regenerated_sections`).
+6. **Blind CSV**: Keep `variant_a_source` and `variant_b_source` in `blind_key.json` ONLY (not in `review_scores.csv`), so `review_scores.csv` remains genuinely blind for the clinician reviewer.
+
+Return the updated complete files (`pyproject.toml`, `eval/runner.py`, `tests/test_eval.py`, and any other changed `eval/` files) in full, plus the commands to run.
