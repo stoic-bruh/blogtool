@@ -1,7 +1,7 @@
 # PROJECT_STATE.md
 
-**Current Milestone:** Task 9 (Draft Generator) Complete
-**Verification Status:** All checks passing — `pytest` (58 passed, 1 skipped live `@pytest.mark.e2e` test gated by `RUN_LIVE_TESTS=1` + `OPENAI_API_KEY`), `ruff check`, `ruff format --check`, and strict `mypy` (43 source files).
+**Current Milestone:** Task 10 (Claim Verifier and Quality Gate) Complete
+**Verification Status:** All checks passing — `pytest` (65 passed, 1 skipped live `@pytest.mark.e2e` test gated by `RUN_LIVE_TESTS=1` + `OPENAI_API_KEY`), `ruff check`, `ruff format --check`, and strict `mypy` (48 source files).
 
 ---
 
@@ -16,6 +16,7 @@
 - **Task 7 — Keyword Plan:** DataForSEO v3 client (`HttpDataForSEOClient`, `FakeDataForSEOClient`) and `generate_keyword_plan(...)` clustering ideas + SERP results via `llm.call("topic_planning", ...)`.
 - **Task 8 — Duplicate Detection:** Added `posts.embedding` (`Vector(1536)`) via `0002_post_embedding` migration, calibrated `duplicate_detection.similarity_threshold: 0.60` in `config/models.yaml`, added `planning/duplicates.py` (`find_duplicate_posts`, `assert_not_duplicate_before_drafting`), and integrated semantic duplicate filtering into `generate_keyword_plan`.
 - **Task 9 — Draft Generator:** Implemented 3-step article drafting (`drafting/schemas.py`, `drafting/prompts.py`, `drafting/generator.py`) with clinic profile + pgvector source retrieval, brief -> outline -> draft JSON generation via `llm.call("article_drafting", ...)`, strict claim-to-source-chunk validation, `Post` creation/transition (`DRAFTING` -> `DRAFTED`), and `PostVersion` (`initial_draft`) snapshotting.
+- **Task 10 — Claim Verifier & Quality Gate:** Implemented cross-family claim extraction & verification (`verify/schemas.py`, `verify/prompts.py`, `verify/rules.py`, `verify/verifier.py`) with XML prompt-injection fencing, deterministic rule checks (dosage, banned phrases, clinic avoid list, required disclaimer, raw URL & citation allowlist, ungrounded statistics, Flesch readability, word bounds, clinic details, duplicate similarity threshold), single-pass section regeneration, and `PostStatus.CHECKING` -> `APPROVED` / `HELD_FOR_REVIEW` + `PostVersion` persistence (`config/models.yaml` `quality_gate:`).
 
 ---
 
@@ -71,7 +72,14 @@
 │   ├── test_keyword_plan.py    # 5 tests (Task 7)
 │   ├── test_llm.py             # 4 tests (Task 4)
 │   ├── test_sources.py         # 13 tests (Task 6)
-│   └── ...                     # 14 tests (Tasks 1–3; 59 tests total)
+│   ├── test_verify.py          # 7 tests (Task 10)
+│   └── ...                     # 14 tests (Tasks 1–3; 66 tests total)
+├── verify/
+│   ├── __init__.py
+│   ├── prompts.py
+│   ├── rules.py
+│   ├── schemas.py
+│   └── verifier.py
 └── workers/
     ├── __init__.py
     ├── registry.py
@@ -99,7 +107,7 @@
 ### `workers/`, `llm/`, `config/`, `sources/`
 - `workers/`: `JobRegistry`, `JobRunner`, `WorkerConfig`, `JobExecutionResult`, `calculate_backoff_seconds`
 - `llm/`: `llm.call(...)`, `load_models_config`, `OpenAIProvider`, `GeminiProvider`, `FakeLLMProvider`, error hierarchy
-- `config/models.yaml`: `default_monthly_spend_cap_usd`, `tasks` (`topic_planning`, `article_drafting`, `fact_checking`), `embeddings` (`provider: openai`, `model: text-embedding-3-small`, `dimensions: 1536`), `duplicate_detection` (`similarity_threshold: 0.60`)
+- `config/models.yaml`: `default_monthly_spend_cap_usd`, `tasks` (`topic_planning`, `article_drafting`, `fact_checking`), `embeddings` (`provider: openai`, `model: text-embedding-3-small`, `dimensions: 1536`), `duplicate_detection` (`similarity_threshold: 0.60`), `quality_gate` (`support_rate_threshold: 0.95`, `min_words`, `max_words`, `required_disclaimer`, `banned_phrases`)
 - `sources/`: `IngestedSource`, `RetrievedChunk`, `approve_source`, `ingest_source`, `retrieve`, `sources.cli:main`
 
 ### `drafting/`
@@ -107,6 +115,13 @@
 - `drafting/prompts.py`: `DRAFTING_SYSTEM_RULES`, `build_brief_prompt`, `build_outline_prompt`, `build_draft_prompt`
 - `drafting/generator.py`: `generate_article_draft`, `InsufficientSourcesError`, `InvalidClaimSourceError`, `MissingPlanItemError`, `MissingClinicProfileError`
 - `drafting/__init__.py`: re-exports all public symbols from `drafting.schemas`, `drafting.prompts`, and `drafting.generator`.
+
+### `verify/`
+- `verify/schemas.py`: `ClaimStatus`, `FactCheckDecision`, `ExtractedClaim`, `ClaimExtractionResult`, `VerifiedClaim`, `ClaimVerdictItem`, `ClaimVerificationResult`, `SectionRegenResult`, `QualityScorecard`
+- `verify/prompts.py`: `VERIFIER_SYSTEM_RULES`, `build_claim_extraction_prompt`, `build_claim_verification_prompt`, `build_section_regeneration_prompt`
+- `verify/rules.py`: `RuleFinding`, `RuleCheckOutcome`, `normalize_url`, `extract_urls`, `calculate_flesch_reading_ease`, `count_words`, `check_clinic_details_present`, `run_rule_checks`
+- `verify/verifier.py`: `VerificationError`, `CrossFamilyModelError`, `VerificationReport`, `assert_cross_family_models`, `load_quality_gate_config`, `verify_and_gate_article`
+- `verify/__init__.py`: re-exports public symbols from `verify.schemas`, `verify.rules`, and `verify.verifier`.
 
 ### `planning/`
 - `planning/dataforseo.py`: `DataForSEOClient`, `HttpDataForSEOClient`, `FakeDataForSEOClient`, `KeywordIdea`, `SerpResult`, errors
@@ -137,11 +152,11 @@
 
 - **Calibrated pgvector Duplicate Threshold (`0.60`):** Measured cosine similarity under `FakeEmbeddingProvider` on realistic clinic near-duplicates (`0.6647`–`0.7153`) vs. distinct topics (`0.0772`–`0.0927`) and configured `duplicate_detection.similarity_threshold: 0.60` in `config/models.yaml`.
 - **Two-Stage Duplicate Enforcement:** Semantic duplicate checks run during `generate_keyword_plan` (skipping near-duplicates) and via `assert_not_duplicate_before_drafting` (raising `DuplicateTopicError`) before article drafting, always scoped by `clinic_id`.
-- **Strict Quality Gates:** All changes pass `pytest` (58 passed, 1 skipped live `@pytest.mark.e2e` test), `ruff check`, `ruff format --check`, and strict `mypy`.
+- **Strict Quality Gates:** All changes pass `pytest` (65 passed, 1 skipped live `@pytest.mark.e2e` test), `ruff check`, `ruff format --check`, and strict `mypy`.
 
 ---
 
 ## Known Issues & Unfinished Work
 
 - **Known Issue:** `scripts/migrate.ps1` sets `$ErrorActionPreference = "Stop"`, causing PowerShell to throw a `NativeCommandError` when Alembic writes `INFO` logs to `stderr`. Workaround: run `uv run alembic upgrade head` directly.
-- **Unfinished:** Fact-checking (`verify/`), WhatsApp preview/HOLD (`whatsapp/`), PHP bridge & publishing (`publish/`, `bridge/`), FastAPI endpoints beyond `/health`, and end-to-end integration tests.
+- **Unfinished:** WhatsApp preview/HOLD (`whatsapp/`), PHP bridge & publishing (`publish/`, `bridge/`), FastAPI endpoints beyond `/health`, and end-to-end integration tests.

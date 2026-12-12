@@ -4,21 +4,19 @@ tasks:
   topic_planning:
     provider: openai
     model: gpt-4o-mini
-    max_tokens: 2048
+    max_tokens: 2000
     input_cost_per_1m: "0.15"
     output_cost_per_1m: "0.60"
-
   article_drafting:
     provider: openai
     model: gpt-4o
-    max_tokens: 4096
+    max_tokens: 4000
     input_cost_per_1m: "2.50"
     output_cost_per_1m: "10.00"
-
   fact_checking:
     provider: gemini
     model: gemini-2.5-flash
-    max_tokens: 2048
+    max_tokens: 2500
     input_cost_per_1m: "0.15"
     output_cost_per_1m: "0.60"
 
@@ -29,3 +27,14 @@ embeddings:
 
 duplicate_detection:
   similarity_threshold: 0.60
+
+quality_gate:
+  support_rate_threshold: 0.95
+  min_words: 150
+  max_words: 2500
+  required_disclaimer: "This article is for informational purposes only and does not constitute medical advice. Please consult a qualified healthcare professional."
+  banned_phrases:
+    - "miracle cure"
+    - "100% guaranteed cure"
+    - "no side effects"
+    - "replaces medical advice"

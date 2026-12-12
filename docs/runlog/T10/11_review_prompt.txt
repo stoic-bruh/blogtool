@@ -1,0 +1,1593 @@
+﻿You are a security-minded code reviewer. This code was written by someone else. Do not rewrite it. List problems by severity (high, medium, low), each with the file, the line or function, and how to fix it. If you find nothing in a category, say so.
+
+Check: every query scoped by clinic_id; secrets never logged or stored in plain text; signatures compared in constant time; timestamps and nonces checked; inputs validated (slugs, sizes); errors not swallowed; retries safe to repeat; tests assert real behaviour and are not trivially passing; any API parameter or library function that looks invented.
+
+TASK-SPECIFIC FOCUS
+- T10 (quality gate): invented statistics and citations rejected; the verifier model is from a different family than the writer; failures held, never published.
+- All tasks: errors not swallowed; tests assert real behaviour; no invented library functions or API parameters.
+
+TASK SPEC
+### Task 10: Claim verifier and quality gate
+
+**Build:**
+
+1. Extract every factual claim from the draft.
+2. Verify each claim against the retrieved chunks with a model from a different family than the writer. Each claim is marked supported, partially supported, unsupported or contradicted, with the evidence.
+3. Rule checks: banned phrases, the clinic's avoid list, the required disclaimer, any cited study or link not in the source set (reject), and any statistic not in the sources (flag).
+4. Scorecard: support rate, flags, readability, length, similarity to existing posts, and whether clinic-specific details are present.
+5. Decision: pass if the support rate is at or above a configured value (start at 0.95) with no contradicted claims or rule flags. Otherwise regenerate only the failing sections once using the verifier notes, re-verify, and if it still fails set the status to held\_for\_review with the report.
+
+**Done when:** a seeded bad article (invented statistic, a dosage) is rejected and a good article passes.
+
+CODE
+=== config/models.yaml ===
+default_monthly_spend_cap_usd: "50.00"
+
+tasks:
+  topic_planning:
+    provider: openai
+    model: gpt-4o-mini
+    max_tokens: 2000
+    input_cost_per_1m: "0.15"
+    output_cost_per_1m: "0.60"
+  article_drafting:
+    provider: openai
+    model: gpt-4o
+    max_tokens: 4000
+    input_cost_per_1m: "2.50"
+    output_cost_per_1m: "10.00"
+  fact_checking:
+    provider: gemini
+    model: gemini-2.5-flash
+    max_tokens: 2500
+    input_cost_per_1m: "0.15"
+    output_cost_per_1m: "0.60"
+
+embeddings:
+  provider: openai
+  model: text-embedding-3-small
+  dimensions: 1536
+
+duplicate_detection:
+  similarity_threshold: 0.60
+
+quality_gate:
+  support_rate_threshold: 0.95
+  min_words: 150
+  max_words: 2500
+  required_disclaimer: "This article is for informational purposes only and does not constitute medical advice. Please consult a qualified healthcare professional."
+  banned_phrases:
+    - "miracle cure"
+    - "100% guaranteed cure"
+    - "no side effects"
+    - "replaces medical advice"
+
+=== verify/__init__.py ===
+from verify.rules import (
+    RuleCheckOutcome,
+    RuleFinding,
+    calculate_flesch_reading_ease,
+    check_clinic_details_present,
+    run_rule_checks,
+)
+from verify.schemas import (
+    ClaimExtractionResult,
+    ClaimStatus,
+    ClaimVerificationResult,
+    ExtractedClaim,
+    FactCheckDecision,
+    QualityScorecard,
+    SectionRegenResult,
+    VerifiedClaim,
+)
+from verify.verifier import (
+    CrossFamilyModelError,
+    VerificationError,
+    VerificationReport,
+    load_quality_gate_config,
+    verify_and_gate_article,
+)
+
+__all__ = [
+    "ClaimExtractionResult",
+    "ClaimStatus",
+    "ClaimVerificationResult",
+    "CrossFamilyModelError",
+    "ExtractedClaim",
+    "FactCheckDecision",
+    "QualityScorecard",
+    "RuleCheckOutcome",
+    "RuleFinding",
+    "SectionRegenResult",
+    "VerificationError",
+    "VerificationReport",
+    "VerifiedClaim",
+    "calculate_flesch_reading_ease",
+    "check_clinic_details_present",
+    "load_quality_gate_config",
+    "run_rule_checks",
+    "verify_and_gate_article",
+]
+
+=== verify/schemas.py ===
+from __future__ import annotations
+
+from enum import StrEnum
+
+from pydantic import BaseModel, Field
+
+
+class ClaimStatus(StrEnum):
+    SUPPORTED = "supported"
+    PARTIALLY_SUPPORTED = "partially_supported"
+    UNSUPPORTED = "unsupported"
+    CONTRADICTED = "contradicted"
+
+
+class FactCheckDecision(StrEnum):
+    PASSED = "passed"
+    REGENERATED_PASSED = "regenerated_passed"
+    HELD_FOR_REVIEW = "held_for_review"
+
+
+class ExtractedClaim(BaseModel):
+    id: str = Field(min_length=1)
+    section: str = Field(default="General", min_length=1)
+    statement: str = Field(min_length=1)
+    has_statistic: bool = False
+    cited_sources: list[str] = Field(default_factory=list)
+
+
+class ClaimExtractionResult(BaseModel):
+    claims: list[ExtractedClaim] = Field(default_factory=list)
+
+
+class VerifiedClaim(BaseModel):
+    id: str = Field(min_length=1)
+    section: str = Field(default="General", min_length=1)
+    statement: str = Field(min_length=1)
+    status: ClaimStatus
+    evidence: str = Field(min_length=1)
+    has_statistic: bool = False
+    cited_sources: list[str] = Field(default_factory=list)
+
+
+class ClaimVerdictItem(BaseModel):
+    claim_id: str = Field(min_length=1)
+    status: ClaimStatus
+    evidence: str = Field(min_length=1)
+
+
+class ClaimVerificationResult(BaseModel):
+    verdicts: list[ClaimVerdictItem] = Field(default_factory=list)
+
+
+class SectionRegenResult(BaseModel):
+    body: str = Field(min_length=1)
+
+
+class QualityScorecard(BaseModel):
+    support_rate: float = Field(ge=0.0, le=1.0)
+    total_claims: int = Field(ge=0)
+    supported_claims: int = Field(ge=0)
+    partially_supported_claims: int = Field(ge=0)
+    unsupported_claims: int = Field(ge=0)
+    contradicted_claims: int = Field(ge=0)
+    flags: list[str] = Field(default_factory=list)
+    reject_reasons: list[str] = Field(default_factory=list)
+    readability_score: float
+    word_count: int = Field(ge=0)
+    similarity_to_existing_posts: float = Field(ge=0.0, le=1.0)
+    clinic_details_present: bool
+    regenerated_sections: list[str] = Field(default_factory=list)
+
+=== verify/prompts.py ===
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+VERIFIER_SYSTEM_RULES = (
+    "You are a clinical fact-checking verifier. "
+    "Evaluate strictly against the provided approved source chunks. "
+    "Never invent facts or use outside knowledge as source evidence."
+)
+
+
+def build_claim_extraction_prompt(draft_text: str) -> str:
+    return (
+        "Extract every factual claim from the draft below.\n"
+        "Return a JSON object matching the ClaimExtractionResult schema with key 'claims', "
+        "a list of objects each containing:\n"
+        "- 'id': short unique string (e.g. 'c1', 'c2')\n"
+        "- 'section': section heading or 'General'\n"
+        "- 'statement': atomic factual statement\n"
+        "- 'has_statistic': boolean (true if numbers, percentages, rates, or counts are stated)\n"
+        "- 'cited_sources': list of URLs, study names, or source titles mentioned for the claim\n\n"
+        f"DRAFT:\n{draft_text}"
+    )
+
+
+def build_claim_verification_prompt(
+    claims_json: str,
+    source_chunks: Sequence[tuple[str, str, str]],
+) -> str:
+    formatted_chunks = "\n\n".join(
+        f"[Chunk {chunk_id} | URL: {url}]\n{chunk_text}"
+        for chunk_id, url, chunk_text in source_chunks
+    )
+    return (
+        "Verify each extracted claim against the approved source chunks.\n"
+        "Each verdict must have status in "
+        "{'supported', 'partially_supported', 'unsupported', 'contradicted'}\n"
+        "and a concise 'evidence' string citing the relevant chunk ID or explaining "
+        "why it is unsupported/contradicted.\n"
+        "Return a JSON object matching ClaimVerificationResult with key 'verdicts': "
+        "list of {'claim_id': str, 'status': str, 'evidence': str}.\n\n"
+        f"CLAIMS:\n{claims_json}\n\n"
+        f"APPROVED SOURCE CHUNKS:\n{formatted_chunks}"
+    )
+
+
+def build_section_regeneration_prompt(
+    *,
+    section_heading: str,
+    current_body: str,
+    verifier_notes: list[str],
+    allowed_chunks: Sequence[tuple[str, str, str]],
+    clinic_summary: str,
+) -> str:
+    notes_block = "\n".join(f"- {note}" for note in verifier_notes) or "- Fix factual accuracy."
+    chunks_block = "\n\n".join(
+        f"[{chunk_id} | URL: {url}]\n{chunk_text}" for chunk_id, url, chunk_text in allowed_chunks
+    )
+    return (
+        "Rewrite ONLY the target section below to resolve all verifier issues.\n"
+        "Stay strictly grounded in the approved source chunks and preserve clinic details.\n"
+        "Return a JSON object matching SectionRegenResult with key 'body' "
+        "containing the revised section text.\n\n"
+        f"CLINIC CONTEXT:\n{clinic_summary}\n\n"
+        f"SECTION HEADING:\n{section_heading}\n\n"
+        f"CURRENT SECTION BODY:\n{current_body}\n\n"
+        f"VERIFIER NOTES TO RESOLVE:\n{notes_block}\n\n"
+        f"APPROVED SOURCE CHUNKS:\n{chunks_block}"
+    )
+
+=== verify/rules.py ===
+from __future__ import annotations
+
+import re
+import uuid
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from typing import Any, Protocol
+
+from verify.schemas import ClaimStatus, VerifiedClaim
+
+
+class RetrievedChunkLike(Protocol):
+    @property
+    def chunk_id(self) -> uuid.UUID: ...
+    @property
+    def document_id(self) -> uuid.UUID: ...
+    @property
+    def chunk_index(self) -> int: ...
+    @property
+    def text(self) -> str: ...
+    @property
+    def title(self) -> str: ...
+    @property
+    def url(self) -> str: ...
+    @property
+    def publisher(self) -> str: ...
+    @property
+    def license_note(self) -> str: ...
+    @property
+    def distance(self) -> float: ...
+
+
+class ClinicProfileLike(Protocol):
+    @property
+    def name(self) -> str: ...
+    @property
+    def services(self) -> Sequence[str] | None: ...
+    @property
+    def locations(self) -> Sequence[str] | None: ...
+    @property
+    def doctors(self) -> Sequence[str] | None: ...
+    @property
+    def tone(self) -> str | None: ...
+    @property
+    def common_patient_questions(self) -> Sequence[str] | None: ...
+    @property
+    def topics_and_claims_to_avoid(self) -> Sequence[str] | None: ...
+
+
+@dataclass
+class RuleFinding:
+    code: str
+    severity: str  # "reject" or "flag"
+    message: str
+    section: str = "General"
+
+
+@dataclass
+class RuleCheckOutcome:
+    reject_reasons: list[str] = field(default_factory=list)
+    flags: list[RuleFinding] = field(default_factory=list)
+
+
+_DOSAGE_PATTERN = re.compile(
+    r"\b\d+(?:\.\d+)?\s*(?:mg|mcg|g|ml|iu|units?)\b(?:\s*(?:per|every|daily|twice|thrice|q\d+h|x\s*\d+))?",
+    re.IGNORECASE,
+)
+_NUMBER_TOKEN_PATTERN = re.compile(r"\b\d+(?:\.\d+)?%?\b")
+_WORD_PATTERN = re.compile(r"[A-Za-z0-9']+")
+_SENTENCE_SPLIT_PATTERN = re.compile(r"[.!?]+(?:\s+|$)")
+_VOWEL_GROUP_PATTERN = re.compile(r"[aeiouy]+", re.IGNORECASE)
+
+
+def count_syllables(word: str) -> int:
+    cleaned = re.sub(r"[^A-Za-z]", "", word).lower()
+    if not cleaned:
+        return 0
+    if len(cleaned) <= 3:
+        return 1
+    cleaned = re.sub(r"(?:[^laeiouy]es|ed|[^laeiouy]e)$", "", cleaned)
+    cleaned = re.sub(r"^y", "", cleaned)
+    groups = _VOWEL_GROUP_PATTERN.findall(cleaned)
+    return max(1, len(groups))
+
+
+def calculate_flesch_reading_ease(text: str) -> float:
+    words = _WORD_PATTERN.findall(text)
+    if not words:
+        return 0.0
+    sentences = [s for s in _SENTENCE_SPLIT_PATTERN.split(text.strip()) if s.strip()]
+    sentence_count = max(1, len(sentences))
+    syllable_count = sum(count_syllables(w) for w in words)
+    words_per_sentence = len(words) / sentence_count
+    syllables_per_word = syllable_count / len(words)
+    score = 206.835 - (1.015 * words_per_sentence) - (84.6 * syllables_per_word)
+    return round(max(0.0, min(121.22, score)), 2)
+
+
+def count_words(text: str) -> int:
+    return len(_WORD_PATTERN.findall(text))
+
+
+def check_clinic_details_present(text: str, clinic: ClinicProfileLike) -> bool:
+    lowered = text.lower()
+    if clinic.name and clinic.name.strip().lower() in lowered:
+        return True
+    candidates: list[str] = []
+    for seq in (clinic.services, clinic.locations, clinic.doctors, clinic.common_patient_questions):
+        if seq:
+            candidates.extend(item.strip().lower() for item in seq if item and item.strip())
+    return any(term in lowered for term in candidates)
+
+
+def _collect_allowed_sources(chunks: Sequence[RetrievedChunkLike]) -> set[str]:
+    allowed: set[str] = set()
+    for chunk in chunks:
+        if chunk.url:
+            allowed.add(chunk.url.strip().lower())
+        if chunk.title:
+            allowed.add(chunk.title.strip().lower())
+        if chunk.publisher:
+            allowed.add(chunk.publisher.strip().lower())
+    return allowed
+
+
+def _collect_source_numbers(chunks: Sequence[RetrievedChunkLike]) -> set[str]:
+    numbers: set[str] = set()
+    for chunk in chunks:
+        for match in _NUMBER_TOKEN_PATTERN.findall(chunk.text):
+            numbers.add(match.lower())
+    return numbers
+
+
+def run_rule_checks(
+    *,
+    draft_text: str,
+    disclaimer: str,
+    claims: Sequence[VerifiedClaim],
+    clinic_profile: ClinicProfileLike,
+    source_chunks: Sequence[RetrievedChunkLike],
+    policy: dict[str, Any],
+) -> RuleCheckOutcome:
+    outcome = RuleCheckOutcome()
+    lowered_text = draft_text.lower()
+
+    required_disclaimer = str(policy.get("required_disclaimer", "")).strip()
+    if required_disclaimer:
+        has_disclaimer = (
+            required_disclaimer.lower() in lowered_text
+            or required_disclaimer.lower() in disclaimer.lower()
+        )
+        if not has_disclaimer:
+            msg = "Missing required medical disclaimer."
+            outcome.reject_reasons.append(msg)
+            outcome.flags.append(
+                RuleFinding(code="missing_disclaimer", severity="reject", message=msg)
+            )
+
+    banned_phrases: list[str] = [
+        str(p).strip().lower() for p in policy.get("banned_phrases", []) if str(p).strip()
+    ]
+    for phrase in banned_phrases:
+        if phrase in lowered_text:
+            msg = f"Contains banned phrase: '{phrase}'."
+            outcome.reject_reasons.append(msg)
+            outcome.flags.append(RuleFinding(code="banned_phrase", severity="reject", message=msg))
+
+    avoid_items: list[str] = []
+    if clinic_profile.topics_and_claims_to_avoid:
+        avoid_items = [
+            item.strip().lower()
+            for item in clinic_profile.topics_and_claims_to_avoid
+            if item and item.strip()
+        ]
+    for avoid_term in avoid_items:
+        if avoid_term in lowered_text:
+            msg = f"Matches clinic avoid list item: '{avoid_term}'."
+            outcome.reject_reasons.append(msg)
+            outcome.flags.append(
+                RuleFinding(code="clinic_avoid_item", severity="reject", message=msg)
+            )
+
+    if _DOSAGE_PATTERN.search(draft_text):
+        msg = "Draft contains medication dosage instructions, which are disallowed."
+        outcome.reject_reasons.append(msg)
+        outcome.flags.append(RuleFinding(code="dosage_detected", severity="reject", message=msg))
+
+    allowed_sources = _collect_allowed_sources(source_chunks)
+    source_numbers = _collect_source_numbers(source_chunks)
+
+    for claim in claims:
+        for cited in claim.cited_sources:
+            normalized_cited = cited.strip().lower()
+            if normalized_cited and normalized_cited not in allowed_sources:
+                msg = f"Cited source or link not in approved source set: '{cited}'."
+                outcome.reject_reasons.append(msg)
+                outcome.flags.append(
+                    RuleFinding(
+                        code="unapproved_source_citation",
+                        severity="reject",
+                        message=msg,
+                        section=claim.section,
+                    )
+                )
+
+        if claim.has_statistic:
+            claim_numbers = set(_NUMBER_TOKEN_PATTERN.findall(claim.statement))
+            unmatched_nums = {n.lower() for n in claim_numbers if n.lower() not in source_numbers}
+            if unmatched_nums or claim.status in {
+                ClaimStatus.UNSUPPORTED,
+                ClaimStatus.CONTRADICTED,
+                ClaimStatus.PARTIALLY_SUPPORTED,
+            }:
+                msg = f"Statistic in claim '{claim.id}' not verified in source chunks."
+                outcome.flags.append(
+                    RuleFinding(
+                        code="ungrounded_statistic",
+                        severity="flag",
+                        message=msg,
+                        section=claim.section,
+                    )
+                )
+
+    min_words = int(policy.get("min_words", 0))
+    max_words = int(policy.get("max_words", 100_000))
+    word_count = count_words(draft_text)
+    if min_words > 0 and word_count < min_words:
+        outcome.flags.append(
+            RuleFinding(
+                code="below_min_words",
+                severity="flag",
+                message=f"Word count {word_count} is below minimum {min_words}.",
+            )
+        )
+    if max_words > 0 and word_count > max_words:
+        outcome.flags.append(
+            RuleFinding(
+                code="above_max_words",
+                severity="flag",
+                message=f"Word count {word_count} exceeds maximum {max_words}.",
+            )
+        )
+
+    return outcome
+
+=== verify/verifier.py ===
+from __future__ import annotations
+
+import json
+import uuid
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Protocol
+
+import yaml
+from sqlalchemy.orm import Session
+
+from app.db.models import PostStatus
+from app.db.repositories import ClinicRepository, PostRepository, PostVersionRepository
+from llm.client import call as llm_call
+from llm.client import load_models_config
+from llm.providers import LLMProvider
+from sources.retriever import RetrievedChunk
+from verify.prompts import (
+    VERIFIER_SYSTEM_RULES,
+    build_claim_extraction_prompt,
+    build_claim_verification_prompt,
+    build_section_regeneration_prompt,
+)
+from verify.rules import (
+    ClinicProfileLike,
+    calculate_flesch_reading_ease,
+    check_clinic_details_present,
+    count_words,
+    run_rule_checks,
+)
+from verify.schemas import (
+    ClaimExtractionResult,
+    ClaimStatus,
+    ClaimVerificationResult,
+    ExtractedClaim,
+    FactCheckDecision,
+    QualityScorecard,
+    SectionRegenResult,
+    VerifiedClaim,
+)
+
+LLMCallerFn = Callable[..., Any]
+
+
+class VerificationError(Exception):
+    """Base error for article verification."""
+
+
+class CrossFamilyModelError(VerificationError):
+    """Raised when fact_checking uses the same model family/provider as article_drafting."""
+
+
+class DraftLike(Protocol):
+    title: str
+    disclaimer: str
+    sections: list[dict[str, str]]
+
+    def to_text(self) -> str: ...
+
+
+@dataclass
+class VerificationReport:
+    decision: FactCheckDecision
+    scorecard: QualityScorecard
+    claims: list[VerifiedClaim]
+    rule_findings: list[Any] = field(default_factory=list)
+    regenerated_once: bool = False
+    version: int = 1
+
+
+def _model_family(provider: str, model: str) -> str:
+    p = provider.strip().lower()
+    m = model.strip().lower()
+    if "gemini" in m or p == "gemini":
+        return "gemini"
+    if m.startswith(("gpt-", "o1", "o3", "o4")) or p == "openai":
+        return "openai"
+    if "claude" in m or p == "anthropic":
+        return "anthropic"
+    return f"{p}:{m}"
+
+
+def assert_cross_family_models(
+    *,
+    config_path: Path | None = None,
+    draft_provider: LLMProvider | None = None,
+    fact_provider: LLMProvider | None = None,
+) -> None:
+    loaded = load_models_config(config_path)
+    draft_cfg = loaded.tasks["article_drafting"]
+    fact_cfg = loaded.tasks["fact_checking"]
+
+    draft_provider_name = getattr(draft_provider, "provider_name", None) or draft_cfg.provider
+    draft_model_name = getattr(draft_provider, "model_name", None) or draft_cfg.model
+    fact_provider_name = getattr(fact_provider, "provider_name", None) or fact_cfg.provider
+    fact_model_name = getattr(fact_provider, "model_name", None) or fact_cfg.model
+
+    draft_family = _model_family(str(draft_provider_name), str(draft_model_name))
+    fact_family = _model_family(str(fact_provider_name), str(fact_model_name))
+    if draft_family == fact_family:
+        raise CrossFamilyModelError(
+            f"fact_checking family '{fact_family}' must differ from "
+            f"article_drafting family '{draft_family}'."
+        )
+
+
+def load_quality_gate_config(config_path: Path | None = None) -> dict[str, Any]:
+    resolved_path = config_path or Path("config/models.yaml")
+    if not resolved_path.exists():
+        return {
+            "support_rate_threshold": 0.95,
+            "min_words": 150,
+            "max_words": 2500,
+            "required_disclaimer": "",
+            "banned_phrases": [],
+        }
+    with resolved_path.open("r", encoding="utf-8") as handle:
+        loaded = yaml.safe_load(handle) or {}
+    qg = loaded.get("quality_gate")
+    if not isinstance(qg, dict):
+        return {
+            "support_rate_threshold": 0.95,
+            "min_words": 150,
+            "max_words": 2500,
+            "required_disclaimer": "",
+            "banned_phrases": [],
+        }
+    return dict(qg)
+
+
+def _as_extraction_result(raw: ClaimExtractionResult | dict[str, Any]) -> ClaimExtractionResult:
+    if isinstance(raw, ClaimExtractionResult):
+        return raw
+    return ClaimExtractionResult.model_validate(raw)
+
+
+def _as_verification_result(
+    raw: ClaimVerificationResult | dict[str, Any],
+) -> ClaimVerificationResult:
+    if isinstance(raw, ClaimVerificationResult):
+        return raw
+    return ClaimVerificationResult.model_validate(raw)
+
+
+def _as_regen_result(raw: SectionRegenResult | dict[str, Any]) -> SectionRegenResult:
+    if isinstance(raw, SectionRegenResult):
+        return raw
+    return SectionRegenResult.model_validate(raw)
+
+
+def _extract_and_verify_claims(
+    *,
+    draft_text: str,
+    source_chunks: Sequence[RetrievedChunk],
+    session: Session,
+    clinic_id: uuid.UUID,
+    fact_provider: LLMProvider | None = None,
+    config_path: Path | None = None,
+    call_fn: LLMCallerFn = llm_call,
+) -> list[VerifiedClaim]:
+    extraction_raw = call_fn(
+        "fact_checking",
+        [
+            {"role": "system", "content": VERIFIER_SYSTEM_RULES},
+            {"role": "user", "content": build_claim_extraction_prompt(draft_text)},
+        ],
+        ClaimExtractionResult,
+        session=session,
+        clinic_id=clinic_id,
+        provider_override=fact_provider,
+        config_path=config_path,
+    )
+    extraction = _as_extraction_result(extraction_raw)
+
+    extracted: list[ExtractedClaim] = []
+    for idx, item in enumerate(extraction.claims, start=1):
+        extracted.append(
+            ExtractedClaim(
+                id=item.id or f"c{idx}",
+                section=item.section or "General",
+                statement=item.statement,
+                has_statistic=item.has_statistic,
+                cited_sources=[s for s in item.cited_sources if s],
+            )
+        )
+
+    if not extracted:
+        return []
+
+    chunk_tuples = [(str(c.chunk_id), c.url, c.text) for c in source_chunks]
+    verification_raw = call_fn(
+        "fact_checking",
+        [
+            {"role": "system", "content": VERIFIER_SYSTEM_RULES},
+            {
+                "role": "user",
+                "content": build_claim_verification_prompt(
+                    json.dumps([c.model_dump() for c in extracted]),
+                    chunk_tuples,
+                ),
+            },
+        ],
+        ClaimVerificationResult,
+        session=session,
+        clinic_id=clinic_id,
+        provider_override=fact_provider,
+        config_path=config_path,
+    )
+    verification = _as_verification_result(verification_raw)
+
+    verdict_map: dict[str, tuple[ClaimStatus, str]] = {}
+    for verdict in verification.verdicts:
+        cid = verdict.claim_id.strip()
+        if cid:
+            verdict_map[cid] = (verdict.status, verdict.evidence)
+
+    verified: list[VerifiedClaim] = []
+    for claim in extracted:
+        status, evidence = verdict_map.get(
+            claim.id,
+            (ClaimStatus.UNSUPPORTED, "Missing verification verdict for claim."),
+        )
+        verified.append(
+            VerifiedClaim(
+                id=claim.id,
+                section=claim.section,
+                statement=claim.statement,
+                status=status,
+                evidence=evidence,
+                has_statistic=claim.has_statistic,
+                cited_sources=claim.cited_sources,
+            )
+        )
+    return verified
+
+
+def _build_scorecard(
+    *,
+    draft_text: str,
+    claims: Sequence[VerifiedClaim],
+    rule_outcome: Any,
+    similarity_score: float,
+    clinic_details_present: bool,
+    regenerated_sections: list[str],
+) -> QualityScorecard:
+    total = len(claims)
+    supported_count = sum(1 for c in claims if c.status == ClaimStatus.SUPPORTED)
+    partial_count = sum(1 for c in claims if c.status == ClaimStatus.PARTIALLY_SUPPORTED)
+    unsupported_count = sum(1 for c in claims if c.status == ClaimStatus.UNSUPPORTED)
+    contradicted_count = sum(1 for c in claims if c.status == ClaimStatus.CONTRADICTED)
+    support_rate = (supported_count / total) if total > 0 else 1.0
+
+    flag_messages = [f.message for f in rule_outcome.flags]
+    return QualityScorecard(
+        support_rate=round(support_rate, 4),
+        total_claims=total,
+        supported_claims=supported_count,
+        partially_supported_claims=partial_count,
+        unsupported_claims=unsupported_count,
+        contradicted_claims=contradicted_count,
+        flags=flag_messages,
+        reject_reasons=list(rule_outcome.reject_reasons),
+        readability_score=calculate_flesch_reading_ease(draft_text),
+        word_count=count_words(draft_text),
+        similarity_to_existing_posts=max(0.0, min(1.0, float(similarity_score))),
+        clinic_details_present=clinic_details_present,
+        regenerated_sections=regenerated_sections,
+    )
+
+
+def _passes_gate(
+    scorecard: QualityScorecard,
+    threshold: float,
+) -> bool:
+    if scorecard.contradicted_claims > 0:
+        return False
+    if scorecard.reject_reasons:
+        return False
+    if scorecard.flags:
+        return False
+    return scorecard.support_rate >= threshold
+
+
+def _regenerate_failing_sections(
+    *,
+    draft: DraftLike,
+    claims: Sequence[VerifiedClaim],
+    rule_findings: Sequence[Any],
+    source_chunks: Sequence[RetrievedChunk],
+    clinic_profile: ClinicProfileLike,
+    session: Session,
+    clinic_id: uuid.UUID,
+    draft_provider: LLMProvider | None = None,
+    config_path: Path | None = None,
+    call_fn: LLMCallerFn = llm_call,
+) -> list[str]:
+    failing_sections: dict[str, list[str]] = {}
+    for claim in claims:
+        if claim.status != ClaimStatus.SUPPORTED:
+            failing_sections.setdefault(claim.section, []).append(
+                f"[{claim.status.value}] {claim.statement} ({claim.evidence})"
+            )
+    for finding in rule_findings:
+        sec = getattr(finding, "section", "General") or "General"
+        failing_sections.setdefault(sec, []).append(str(getattr(finding, "message", "")))
+
+    if not failing_sections:
+        return []
+
+    chunk_tuples = [(str(c.chunk_id), c.url, c.text) for c in source_chunks]
+    clinic_summary = (
+        f"Clinic: {clinic_profile.name}; "
+        f"Services: {', '.join(clinic_profile.services or [])}; "
+        f"Locations: {', '.join(clinic_profile.locations or [])}; "
+        f"Doctors: {', '.join(clinic_profile.doctors or [])}"
+    )
+
+    regenerated_names: list[str] = []
+    for section in draft.sections:
+        heading = section.get("heading", "General")
+        notes = failing_sections.get(heading)
+        if not notes and "General" in failing_sections:
+            notes = failing_sections["General"]
+        if not notes:
+            continue
+        raw_regen = call_fn(
+            "article_drafting",
+            [
+                {
+                    "role": "system",
+                    "content": (
+                        "You revise specific sections of a clinical blog draft "
+                        "using only approved sources."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": build_section_regeneration_prompt(
+                        section_heading=heading,
+                        current_body=section.get("body", ""),
+                        verifier_notes=notes,
+                        allowed_chunks=chunk_tuples,
+                        clinic_summary=clinic_summary,
+                    ),
+                },
+            ],
+            SectionRegenResult,
+            session=session,
+            clinic_id=clinic_id,
+            provider_override=draft_provider,
+            config_path=config_path,
+        )
+        regen_result = _as_regen_result(raw_regen)
+        if regen_result.body.strip():
+            section["body"] = regen_result.body.strip()
+            regenerated_names.append(heading)
+
+    return regenerated_names
+
+
+def _persist_post_state(
+    *,
+    session: Session,
+    post_repo: PostRepository,
+    version_repo: PostVersionRepository,
+    clinic_id: uuid.UUID,
+    post_id: uuid.UUID,
+    draft: DraftLike,
+    claims_payload: list[dict[str, Any]],
+    scorecard_payload: dict[str, Any],
+    final_status: PostStatus,
+    decision: FactCheckDecision,
+    version: int,
+) -> None:
+    post = post_repo.get_by_id(clinic_id, post_id)
+    if post is None:
+        raise VerificationError(f"Post {post_id} not found for clinic {clinic_id}")
+
+    if hasattr(post, "sections"):
+        post.sections = list(draft.sections)
+    if hasattr(post, "claims"):
+        post.claims = claims_payload
+    if hasattr(post, "scorecard"):
+        post.scorecard = scorecard_payload
+    if hasattr(post, "version"):
+        post.version = version
+
+    session.flush()
+    post_repo.transition_status(clinic_id, post_id, final_status)
+    version_repo.create_snapshot(
+        clinic_id,
+        post_id=post_id,
+        version=version,
+        snapshot={
+            "status": final_status.value,
+            "decision": decision.value,
+            "sections": list(draft.sections),
+            "claims": claims_payload,
+            "scorecard": scorecard_payload,
+        },
+        reason=f"fact_check_{decision.value}",
+    )
+
+
+def verify_and_gate_article(
+    *,
+    clinic_id: uuid.UUID,
+    post_id: uuid.UUID,
+    draft: DraftLike,
+    source_chunks: Sequence[RetrievedChunk],
+    session: Session,
+    policy: dict[str, Any] | None = None,
+    config_path: Path | None = None,
+    draft_provider: LLMProvider | None = None,
+    fact_provider: LLMProvider | None = None,
+    similarity_score: float = 0.0,
+    version: int = 1,
+    call_fn: LLMCallerFn = llm_call,
+) -> VerificationReport:
+    assert_cross_family_models(
+        config_path=config_path,
+        draft_provider=draft_provider,
+        fact_provider=fact_provider,
+    )
+
+    clinic_repo = ClinicRepository(session)
+    post_repo = PostRepository(session)
+    version_repo = PostVersionRepository(session)
+
+    clinic_profile = clinic_repo.get_profile(clinic_id)
+    if clinic_profile is None:
+        raise VerificationError(f"Clinic {clinic_id} not found")
+    active_policy = policy if policy is not None else load_quality_gate_config(config_path)
+    threshold = float(active_policy.get("support_rate_threshold", 0.95))
+
+    post_repo.transition_status(clinic_id, post_id, PostStatus.CHECKING)
+    session.flush()
+
+    claims = _extract_and_verify_claims(
+        draft_text=draft.to_text(),
+        source_chunks=source_chunks,
+        session=session,
+        clinic_id=clinic_id,
+        fact_provider=fact_provider,
+        config_path=config_path,
+        call_fn=call_fn,
+    )
+    rule_outcome = run_rule_checks(
+        draft_text=draft.to_text(),
+        disclaimer=draft.disclaimer,
+        claims=claims,
+        clinic_profile=clinic_profile,
+        source_chunks=source_chunks,
+        policy=active_policy,
+    )
+    clinic_present = check_clinic_details_present(draft.to_text(), clinic_profile)
+    scorecard = _build_scorecard(
+        draft_text=draft.to_text(),
+        claims=claims,
+        rule_outcome=rule_outcome,
+        similarity_score=similarity_score,
+        clinic_details_present=clinic_present,
+        regenerated_sections=[],
+    )
+
+    regenerated_once = False
+    decision = FactCheckDecision.HELD_FOR_REVIEW
+
+    if _passes_gate(scorecard, threshold):
+        decision = FactCheckDecision.PASSED
+    else:
+        regenerated_once = True
+        regen_names = _regenerate_failing_sections(
+            draft=draft,
+            claims=claims,
+            rule_findings=rule_outcome.flags,
+            source_chunks=source_chunks,
+            clinic_profile=clinic_profile,
+            session=session,
+            clinic_id=clinic_id,
+            draft_provider=draft_provider,
+            config_path=config_path,
+            call_fn=call_fn,
+        )
+        claims = _extract_and_verify_claims(
+            draft_text=draft.to_text(),
+            source_chunks=source_chunks,
+            session=session,
+            clinic_id=clinic_id,
+            fact_provider=fact_provider,
+            config_path=config_path,
+            call_fn=call_fn,
+        )
+        rule_outcome = run_rule_checks(
+            draft_text=draft.to_text(),
+            disclaimer=draft.disclaimer,
+            claims=claims,
+            clinic_profile=clinic_profile,
+            source_chunks=source_chunks,
+            policy=active_policy,
+        )
+        clinic_present = check_clinic_details_present(draft.to_text(), clinic_profile)
+        scorecard = _build_scorecard(
+            draft_text=draft.to_text(),
+            claims=claims,
+            rule_outcome=rule_outcome,
+            similarity_score=similarity_score,
+            clinic_details_present=clinic_present,
+            regenerated_sections=regen_names,
+        )
+        if _passes_gate(scorecard, threshold):
+            decision = FactCheckDecision.REGENERATED_PASSED
+        else:
+            decision = FactCheckDecision.HELD_FOR_REVIEW
+
+    final_status = (
+        PostStatus.APPROVED
+        if decision in {FactCheckDecision.PASSED, FactCheckDecision.REGENERATED_PASSED}
+        else PostStatus.HELD_FOR_REVIEW
+    )
+    scorecard_payload = scorecard.model_dump()
+    scorecard_payload["decision"] = decision.value
+    claims_payload = [c.model_dump() for c in claims]
+
+    _persist_post_state(
+        session=session,
+        post_repo=post_repo,
+        version_repo=version_repo,
+        clinic_id=clinic_id,
+        post_id=post_id,
+        draft=draft,
+        claims_payload=claims_payload,
+        scorecard_payload=scorecard_payload,
+        final_status=final_status,
+        decision=decision,
+        version=version,
+    )
+
+    return VerificationReport(
+        decision=decision,
+        scorecard=scorecard,
+        claims=claims,
+        rule_findings=list(rule_outcome.flags),
+        regenerated_once=regenerated_once,
+        version=version,
+    )
+
+=== tests/test_verify.py ===
+from __future__ import annotations
+
+import json
+import os
+import uuid
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import Any
+
+import pytest
+from cryptography.fernet import Fernet
+from pydantic import BaseModel, SecretStr
+from sqlalchemy.orm import Session
+
+from app.clinic_profile import ClinicProfileCreate
+from app.db.models import Base, Post, PostStatus, PostVersion
+from app.db.repositories import ClinicRepository, PostRepository, PostVersionRepository
+from app.db.session import create_db_engine
+from llm.providers import ProviderResponse, TaskModelConfig
+from sources.retriever import RetrievedChunk
+from verify.rules import (
+    RuleCheckOutcome,
+    calculate_flesch_reading_ease,
+    check_clinic_details_present,
+    run_rule_checks,
+)
+from verify.schemas import ClaimStatus, FactCheckDecision, VerifiedClaim
+from verify.verifier import (
+    CrossFamilyModelError,
+    VerificationReport,
+    verify_and_gate_article,
+)
+
+
+class _SequenceLLMProvider:
+    """Deterministic LLMProvider returning canned JSON responses with provider/model metadata."""
+
+    def __init__(
+        self,
+        *,
+        provider_name: str,
+        model_name: str,
+        responses: list[str],
+    ) -> None:
+        self.provider_name = provider_name
+        self.model_name = model_name
+        self._responses = list(responses)
+        self.calls: list[dict[str, Any]] = []
+
+    def generate(
+        self,
+        *,
+        config: TaskModelConfig,
+        messages: Sequence[Mapping[str, Any]],
+        schema: type[BaseModel] | dict[str, Any],
+    ) -> ProviderResponse:
+        self.calls.append(
+            {
+                "model": config.model,
+                "messages": [dict(m) for m in messages],
+                "schema": schema,
+            }
+        )
+        if not self._responses:
+            raise AssertionError("_SequenceLLMProvider ran out of configured responses")
+        return ProviderResponse(
+            raw_json=self._responses.pop(0),
+            input_tokens=100,
+            output_tokens=150,
+        )
+
+
+@dataclass
+class _DraftDoc:
+    title: str
+    disclaimer: str
+    sections: list[dict[str, str]]
+
+    def to_text(self) -> str:
+        parts = [self.title]
+        for sec in self.sections:
+            parts.append(f"{sec.get('heading', '')}\n{sec.get('body', '')}")
+        if self.disclaimer:
+            parts.append(self.disclaimer)
+        return "\n\n".join(parts)
+
+
+def _db_url() -> str | None:
+    return os.environ.get("TEST_DATABASE_URL") or os.environ.get("DATABASE_URL")
+
+
+@pytest.fixture
+def db_session() -> Iterator[Session]:
+    url = _db_url()
+    if not url:
+        pytest.skip("TEST_DATABASE_URL or DATABASE_URL not set for Postgres integration tests")
+    engine = create_db_engine(url)
+    Base.metadata.create_all(engine)
+    connection = engine.connect()
+    transaction = connection.begin()
+    session = Session(bind=connection)
+    try:
+        yield session
+    finally:
+        session.close()
+        transaction.rollback()
+        connection.close()
+        engine.dispose()
+
+
+def _create_clinic_and_draft_post(
+    session: Session,
+    draft: _DraftDoc,
+) -> tuple[uuid.UUID, uuid.UUID]:
+    clinic_repo = ClinicRepository(session)
+    suffix = uuid.uuid4().hex[:8]
+    profile_payload = ClinicProfileCreate(
+        name="Sunrise Health Clinic",
+        website=f"https://sunrise-{suffix}.example.com",
+        specialty="Primary Care",
+        niche="primary_care",
+        timezone="America/Chicago",
+        services=["Primary Care", "Preventive Health"],
+        locations=["Austin, TX"],
+        doctors=["Dr. Maya Patel, MD"],
+        tone="warm, clear, evidence-based",
+        topics_to_include=["Preventive screenings", "Daily wellness"],
+        topics_and_claims_to_avoid=["miracle cure", "100% guaranteed cure"],
+        common_patient_questions=[
+            "When should I schedule an annual checkup?",
+            "What preventive screenings are recommended?",
+            "How should I prepare for a wellness visit?",
+            "What lifestyle habits support heart health?",
+            "When should I follow up with my doctor?",
+        ],
+        posting_frequency="weekly",
+        posting_days=["mon", "thu"],
+        posting_time="09:00",
+        whatsapp_number="+14155550199",
+        whatsapp_consent=True,
+        whatsapp_consent_at=datetime.now(UTC),
+        bridge_url=f"https://sunrise-{suffix}.example.com/wp-json/bridge/v1/publish",
+        bridge_secret=SecretStr("super-secret-token-value"),
+    )
+    fernet_key = Fernet.generate_key().decode("utf-8")
+    clinic_profile = clinic_repo.create_with_profile(profile_payload, encryption_key=fernet_key)
+    session.flush()
+
+    post = Post(
+        clinic_id=clinic_profile.id,
+        title=draft.title,
+        slug=f"post-{suffix}",
+        status=PostStatus.DRAFTED.value,
+        meta_description="Preventive care overview for clinic patients.",
+        h1=draft.title,
+        summary="Summary of preventive care guidance.",
+        sections=list(draft.sections),
+        claims=[],
+        scorecard={},
+        version=1,
+    )
+    session.add(post)
+    session.flush()
+    return clinic_profile.id, post.id
+
+
+def _good_draft(disclaimer: str) -> _DraftDoc:
+    return _DraftDoc(
+        title="Preventive Care at Sunrise Health Clinic",
+        disclaimer=disclaimer,
+        sections=[
+            {
+                "heading": "Clinic Care",
+                "body": (
+                    "Sunrise Health Clinic offers preventive health services in Austin, TX "
+                    "with Dr. Maya Patel, MD. Routine visits help patients stay informed "
+                    "and plan ongoing care with clear guidance."
+                ),
+            },
+            {
+                "heading": "Daily Habits",
+                "body": (
+                    "Steady physical activity and balanced nutrition support long-term "
+                    "wellness. Patients can review questions during scheduled appointments."
+                ),
+            },
+        ],
+    )
+
+
+def _bad_draft(disclaimer: str) -> _DraftDoc:
+    return _DraftDoc(
+        title="Rapid Treatment Protocol",
+        disclaimer=disclaimer,
+        sections=[
+            {
+                "heading": "Dosage & Results",
+                "body": (
+                    "Take 500 mg of ibuprofen every 2 hours for rapid relief. "
+                    "Studies show 98.7% of patients recover in 24 hours."
+                ),
+            }
+        ],
+    )
+
+
+def _policy() -> dict[str, Any]:
+    disclaimer = (
+        "This article is for informational purposes only and does not constitute medical advice. "
+        "Please consult a qualified healthcare professional."
+    )
+    return {
+        "support_rate_threshold": 0.95,
+        "min_words": 10,
+        "max_words": 2500,
+        "required_disclaimer": disclaimer,
+        "banned_phrases": ["miracle cure", "100% guaranteed cure"],
+    }
+
+
+def _make_chunks() -> list[RetrievedChunk]:
+    doc_id = uuid.uuid4()
+    return [
+        RetrievedChunk(
+            chunk_id=uuid.uuid4(),
+            document_id=doc_id,
+            chunk_index=0,
+            text=(
+                "Sunrise Health Clinic offers preventive health services in Austin, TX "
+                "with Dr. Maya Patel, MD."
+            ),
+            title="Preventive Care Guide",
+            url="https://example.org/preventive",
+            publisher="Approved Medical Society",
+            license_note="CC-BY-4.0",
+            distance=0.1,
+        ),
+        RetrievedChunk(
+            chunk_id=uuid.uuid4(),
+            document_id=doc_id,
+            chunk_index=1,
+            text="Steady physical activity and balanced nutrition support long-term wellness.",
+            title="Daily Wellness Guide",
+            url="https://example.org/wellness",
+            publisher="Approved Medical Society",
+            license_note="CC-BY-4.0",
+            distance=0.15,
+        ),
+    ]
+
+
+def test_good_article_passes_and_transitions_to_approved_in_postgres(db_session: Session) -> None:
+    pol = _policy()
+    draft = _good_draft(pol["required_disclaimer"])
+    clinic_id, post_id = _create_clinic_and_draft_post(db_session, draft)
+    chunks = _make_chunks()
+
+    fake_verifier = _SequenceLLMProvider(
+        provider_name="gemini",
+        model_name="gemini-2.5-flash",
+        responses=[
+            json.dumps(
+                {
+                    "claims": [
+                        {
+                            "id": "c1",
+                            "section": "Clinic Care",
+                            "statement": (
+                                "Sunrise Health Clinic offers preventive health services "
+                                "in Austin, TX."
+                            ),
+                            "has_statistic": False,
+                            "cited_sources": ["https://example.org/preventive"],
+                        },
+                        {
+                            "id": "c2",
+                            "section": "Daily Habits",
+                            "statement": (
+                                "Steady physical activity and balanced nutrition support "
+                                "long-term wellness."
+                            ),
+                            "has_statistic": False,
+                            "cited_sources": ["https://example.org/wellness"],
+                        },
+                    ]
+                }
+            ),
+            json.dumps(
+                {
+                    "verdicts": [
+                        {
+                            "claim_id": "c1",
+                            "status": "supported",
+                            "evidence": "Matches approved chunk on preventive care in Austin, TX.",
+                        },
+                        {
+                            "claim_id": "c2",
+                            "status": "supported",
+                            "evidence": (
+                                "Matches approved chunk on physical activity and nutrition."
+                            ),
+                        },
+                    ]
+                }
+            ),
+        ],
+    )
+
+    report = verify_and_gate_article(
+        clinic_id=clinic_id,
+        post_id=post_id,
+        draft=draft,
+        source_chunks=chunks,
+        session=db_session,
+        policy=pol,
+        fact_provider=fake_verifier,
+        similarity_score=0.14,
+    )
+
+    assert isinstance(report, VerificationReport)
+    assert report.decision == FactCheckDecision.PASSED
+    assert report.scorecard.support_rate == pytest.approx(1.0)
+    assert report.scorecard.clinic_details_present is True
+
+    post_repo = PostRepository(db_session)
+    persisted_post = post_repo.get_by_id(clinic_id, post_id)
+    assert persisted_post is not None
+    assert persisted_post.status == PostStatus.APPROVED.value
+    assert persisted_post.scorecard["decision"] == "passed"
+    assert len(persisted_post.claims) == 2
+
+    versions = (
+        db_session.query(PostVersion)
+        .filter(PostVersion.clinic_id == clinic_id, PostVersion.post_id == post_id)
+        .all()
+    )
+    assert len(versions) == 1
+    assert versions[0].snapshot["status"] == PostStatus.APPROVED.value
+
+
+def test_bad_article_with_dosage_and_invented_stat_held_for_review(db_session: Session) -> None:
+    pol = _policy()
+    draft = _bad_draft(pol["required_disclaimer"])
+    clinic_id, post_id = _create_clinic_and_draft_post(db_session, draft)
+    chunks = _make_chunks()
+
+    fake_verifier = _SequenceLLMProvider(
+        provider_name="gemini",
+        model_name="gemini-2.5-flash",
+        responses=[
+            json.dumps(
+                {
+                    "claims": [
+                        {
+                            "id": "c1",
+                            "section": "Dosage & Results",
+                            "statement": "Take 500 mg of ibuprofen every 2 hours for rapid relief.",
+                            "has_statistic": False,
+                            "cited_sources": [],
+                        },
+                        {
+                            "id": "c2",
+                            "section": "Dosage & Results",
+                            "statement": "Studies show 98.7% of patients recover in 24 hours.",
+                            "has_statistic": True,
+                            "cited_sources": [],
+                        },
+                    ]
+                }
+            ),
+            json.dumps(
+                {
+                    "verdicts": [
+                        {
+                            "claim_id": "c1",
+                            "status": "unsupported",
+                            "evidence": "Dosage schedule not in approved source chunks.",
+                        },
+                        {
+                            "claim_id": "c2",
+                            "status": "contradicted",
+                            "evidence": (
+                                "98.7% 24-hour recovery statistic is absent from approved sources."
+                            ),
+                        },
+                    ]
+                }
+            ),
+            json.dumps(
+                {
+                    "claims": [
+                        {
+                            "id": "c1",
+                            "section": "Dosage & Results",
+                            "statement": "Take 500 mg of ibuprofen every 2 hours for rapid relief.",
+                            "has_statistic": False,
+                            "cited_sources": [],
+                        },
+                        {
+                            "id": "c2",
+                            "section": "Dosage & Results",
+                            "statement": "Studies show 98.7% of patients recover in 24 hours.",
+                            "has_statistic": True,
+                            "cited_sources": [],
+                        },
+                    ]
+                }
+            ),
+            json.dumps(
+                {
+                    "verdicts": [
+                        {
+                            "claim_id": "c1",
+                            "status": "unsupported",
+                            "evidence": "Still unsupported after regeneration.",
+                        },
+                        {
+                            "claim_id": "c2",
+                            "status": "contradicted",
+                            "evidence": "Still contradicted after regeneration.",
+                        },
+                    ]
+                }
+            ),
+        ],
+    )
+    fake_drafter = _SequenceLLMProvider(
+        provider_name="openai",
+        model_name="gpt-4o",
+        responses=[
+            json.dumps(
+                {
+                    "body": (
+                        "Take 500 mg of ibuprofen every 2 hours. "
+                        "Studies show 98.7% of patients recover in 24 hours."
+                    )
+                }
+            )
+        ],
+    )
+
+    report = verify_and_gate_article(
+        clinic_id=clinic_id,
+        post_id=post_id,
+        draft=draft,
+        source_chunks=chunks,
+        session=db_session,
+        policy=pol,
+        draft_provider=fake_drafter,
+        fact_provider=fake_verifier,
+    )
+
+    assert report.decision == FactCheckDecision.HELD_FOR_REVIEW
+    assert report.regenerated_once is True
+    assert any("dosage" in r.lower() for r in report.scorecard.reject_reasons)
+    assert any(
+        "ungrounded_statistic" in f or "statistic" in f.lower() for f in report.scorecard.flags
+    )
+
+    post_repo = PostRepository(db_session)
+    persisted_post = post_repo.get_by_id(clinic_id, post_id)
+    assert persisted_post is not None
+    assert persisted_post.status == PostStatus.HELD_FOR_REVIEW.value
+    assert persisted_post.scorecard["decision"] == "held_for_review"
+
+    version_repo = PostVersionRepository(db_session)
+    snapshots = version_repo.list_for_post(clinic_id, post_id)
+    assert len(snapshots) == 1
+    assert snapshots[0].snapshot["status"] == PostStatus.HELD_FOR_REVIEW.value
+
+
+def test_cross_family_model_error_when_same_provider_and_family(db_session: Session) -> None:
+    pol = _policy()
+    draft = _good_draft(pol["required_disclaimer"])
+    clinic_id, post_id = _create_clinic_and_draft_post(db_session, draft)
+    same_family_drafter = _SequenceLLMProvider(
+        provider_name="openai", model_name="gpt-4o", responses=[]
+    )
+    same_family_verifier = _SequenceLLMProvider(
+        provider_name="openai", model_name="gpt-4o-mini", responses=[]
+    )
+
+    with pytest.raises(CrossFamilyModelError):
+        verify_and_gate_article(
+            clinic_id=clinic_id,
+            post_id=post_id,
+            draft=draft,
+            source_chunks=_make_chunks(),
+            session=db_session,
+            policy=pol,
+            draft_provider=same_family_drafter,
+            fact_provider=same_family_verifier,
+        )
+
+
+@dataclass
+class _ClinicStub:
+    name: str = "Sunrise Health Clinic"
+    services: list[str] = field(default_factory=lambda: ["Primary Care"])
+    locations: list[str] = field(default_factory=lambda: ["Austin, TX"])
+    doctors: list[str] = field(default_factory=lambda: ["Dr. Maya Patel, MD"])
+    tone: str = "calm"
+    common_patient_questions: list[str] = field(
+        default_factory=lambda: ["When should I schedule an annual checkup?"]
+    )
+    topics_and_claims_to_avoid: list[str] = field(default_factory=lambda: ["miracle cure"])
+
+
+def test_rule_checks_reject_unapproved_link_and_detect_clinic_details() -> None:
+    chunks = _make_chunks()
+    claims = [
+        VerifiedClaim(
+            id="c1",
+            section="References",
+            statement="External trial showed 42% gain.",
+            status=ClaimStatus.SUPPORTED,
+            evidence="Chunk",
+            has_statistic=True,
+            cited_sources=["https://unapproved.example.com/study"],
+        )
+    ]
+    pol = _policy()
+    clinic_stub = _ClinicStub()
+
+    outcome: RuleCheckOutcome = run_rule_checks(
+        draft_text=f"{pol['required_disclaimer']} External trial showed 42% gain.",
+        disclaimer=pol["required_disclaimer"],
+        claims=claims,
+        clinic_profile=clinic_stub,
+        source_chunks=chunks,
+        policy=pol,
+    )
+    assert any("unapproved.example.com/study" in r for r in outcome.reject_reasons)
+    assert any("statistic" in f.message.lower() for f in outcome.flags)
+    assert check_clinic_details_present("Visit Sunrise Health Clinic in Austin, TX.", clinic_stub)
+    assert not check_clinic_details_present("Generic unbranded text.", clinic_stub)
+    assert (
+        40.0
+        <= calculate_flesch_reading_ease("Short sentences help readers. Clear words stay easy.")
+        <= 121.22
+    )
+

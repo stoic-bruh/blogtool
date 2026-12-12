@@ -1,0 +1,22 @@
+Task Restatement (5 Lines)
+Build Task 10 (verify/) to extract factual claims from drafted articles and verify each claim against retrieved source chunks using a model from a different family than the writer. Enforce deterministic rule checks covering banned phrases, clinic avoid lists, required disclaimers, unapproved external studies/links, and ungrounded statistics. Compute a quality scorecard (support rate, flags, readability, length, duplicate similarity, and clinic-specific details) and apply the pass/retry/hold policy. Pass at a configured support threshold (default 0.95) with no contradictions or rule flags; otherwise regenerate failing sections once with verifier notes, re-verify, and transition to held_for_review with the verification report if still failing.
+
+Files to Create or Change
+config/models.yaml (add quality gate / verification thresholds and rules config under fact_checking / quality_gate if not already present)
+verify/__init__.py (public exports)
+verify/schemas.py (claim extraction, claim verdict + evidence, rule check findings, quality scorecard, verification report, and gate decision models)
+verify/prompts.py (prompts for claim extraction, claim-vs-chunk verification, and targeted section regeneration)
+verify/rules.py (rule checks: banned phrases, clinic avoid list, required disclaimer, cited study/link allowlist against source set, statistic grounding check, readability, length, clinic details)
+verify/verifier.py (orchestrates claim extraction, cross-family LLM verification, rule checks, duplicate similarity lookup, scorecard/decision, single-pass section regeneration, re-verification, and Post / PostVersion / Notification or report persistence)
+tests/test_verify.py (tests written from "Done when" and Task 10 requirements before implementation)
+
+Assumptions
+Cross-family model selection: llm.call("fact_checking", ...) is used and configured in config/models.yaml to a different model family than "article_drafting" (enforced or validated against the writer's model/family).
+Post & status persistence: Existing PostStatus / PostRepository / PostVersionRepository in app/db/ support transitioning a drafted post and recording a new PostVersion snapshot (or storing the report on version/metadata).
+Source set & similarity: Retrieved chunks (RetrievedChunk / source documents) provide the allowed text, links, citations, and statistics for the draft; planning/duplicates.py / PostRepository.find_similar_posts provides existing-post similarity scoped by clinic_id.
+Targeted regeneration: Only sections referenced by failed claims or rule checks are regenerated once via llm.call("article_drafting", ...) (or "fact_checking"), re-assembled into the draft, and re-verified once before holding.
+
+Questions
+Post statuses & report storage: What exact PostStatus enum values exist for passing vs. held_for_review (and does Post have a JSON/report column or should the verification report be stored in PostVersion / notifications / a new migration)?
+Banned phrases, disclaimers, and clinic fields: Where are global banned phrases and required disclaimers defined (e.g., config/models.yaml or ClinicProfile), and what fields on ClinicProfile hold the avoid list and clinic-specific details?
+Section regeneration & metrics: Should section regeneration re-run through drafting/generator.py / llm.call("article_drafting", ...) preserving non-failing sections, and are there specific conventions for readability (e.g., Flesch-Kincaid / syllable formula without extra dependencies) and word/character length bounds?

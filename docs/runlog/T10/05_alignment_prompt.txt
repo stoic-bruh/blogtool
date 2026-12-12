@@ -1,0 +1,16 @@
+Before applying the files, several interfaces in your reply do not match the existing repository code:
+
+1. **`config/models.yaml`**: Your version dropped `input_cost_per_1m` and `output_cost_per_1m` from `tasks:` and changed `max_tokens`. Preserve the existing `default_monthly_spend_cap_usd: "50.00"` and all existing `tasks:` entries (`topic_planning`, `article_drafting`, `fact_checking` with their `provider`, `model`, `max_tokens`, `input_cost_per_1m`, `output_cost_per_1m`), and only add the `quality_gate:` section.
+2. **`llm/client.py` (`llm.call` and `load_models_config`)**:
+   - `load_models_config(config_path: Path | None = None) -> LoadedModelsConfig` returns `.tasks: dict[str, TaskModelConfig]` where `TaskModelConfig` has `.provider` and `.model`.
+   - `llm.call(task: str, messages: Sequence[Mapping[str, Any]], schema: type[TModel] | dict[str, Any], *, session: Session, clinic_id: uuid.UUID, provider_override: LLMProvider | None = None, config_path: Path | None = None) -> TModel | dict[str, Any]`
+   Use `llm.call(...)` with Pydantic response schemas (e.g., `ClaimExtractionResult`, `ClaimVerificationResult`, `SectionRegenResult`) and `messages=[{"role": "system", "content": ...}, {"role": "user", "content": ...}]`, accepting `session: Session` and `clinic_id: uuid.UUID` plus optional `fact_provider: LLMProvider | None = None` and `draft_provider: LLMProvider | None = None` for tests (`FakeLLMProvider`).
+3. **`sources/retriever.py` (`RetrievedChunk`)**:
+   Fields are `chunk_id: uuid.UUID`, `document_id: uuid.UUID`, `chunk_index: int`, `text: str`, `title: str`, `url: str`, `publisher: str`, `license_note: str`, `distance: float`.
+4. **`app/db/repositories.py` (`PostRepository`, `PostVersionRepository`, `ClinicRepository`)**:
+   - `PostRepository(session)` does NOT have `update_verification`. It has `get_by_id(clinic_id, post_id) -> Post | None` and `transition_status(clinic_id, post_id, new_status: PostStatus) -> Post` (using `PostStatus.CHECKING`, `PostStatus.APPROVED`, `PostStatus.HELD_FOR_REVIEW`). You can update `post.sections`, `post.claims`, `post.scorecard`, `post.version`, flush `session`, and call `post_repo.transition_status(...)` directly without modifying `app/db/repositories.py`.
+   - `PostVersionRepository(session).create_snapshot(clinic_id, *, post_id: uuid.UUID, version: int, snapshot: dict[str, Any], reason: str)`.
+   - `ClinicRepository(session).get_profile(clinic_id) -> ClinicProfile`.
+5. **`tests/test_verify.py`**: Do NOT use `MagicMock()` for `post_repo` or `version_repo`. Write real integration tests against Postgres (using `DATABASE_URL` / `TEST_DATABASE_URL`, `create_db_engine`, `Session`, real `ClinicRepository`, `PostRepository`, `PostVersionRepository`, `FakeLLMProvider`, and `RetrievedChunk`) asserting real `PostStatus` transitions (`drafted -> checking -> approved` and `drafted -> checking -> held_for_review`), `post.scorecard`, `post.claims`, `PostVersion` snapshots, and `CrossFamilyModelError`.
+
+Return the complete updated files in full (every file in its own code block with its path on its own line above it), plus the exact commands to run.

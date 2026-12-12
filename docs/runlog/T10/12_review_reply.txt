@@ -1,0 +1,51 @@
+High Severity
+Unapproved URLs and study citations bypass rule checks if omitted from LLM claim extraction
+Location: verify/rules.py — run_rule_checks (lines 180–196)
+Issue: Citation validation only loops over claim.cited_sources returned by the LLM claim-extraction call (for claim in claims: for cited in claim.cited_sources:). If the draft contains raw URLs (https://...) or study citations that the extractor omits or leaves out of cited_sources, they pass without triggering unapproved_source_citation.
+Fix: Extract all URLs directly from draft_text via regex (e.g., https?://[^\s)\]>,\"']+) in addition to claim.cited_sources, normalize them (strip trailing punctuation/slashes), and reject any URL not present in the normalized source_chunks URLs.
+Empty claim extraction (claims = []) yields a 1.0 support rate and passes the quality gate
+Location: verify/verifier.py — _build_scorecard (line 214) and verify_and_gate_article
+Issue: support_rate = (supported_count / total) if total > 0 else 1.0. If the extraction LLM returns an empty claims list (either due to prompt injection in the draft or an ungrounded/vague draft with no extracted claims), support_rate defaults to 1.0 and the article can be approved with zero verified claims.
+Fix: Treat total == 0 as a failure or flag (e.g., support_rate = 0.0 or add a no_claims_extracted flag in run_rule_checks when len(claims) == 0) so an article with zero verified claims is held for review rather than auto-approved.
+Prompt injection via untrusted draft text and section bodies
+Location: verify/prompts.py — build_claim_extraction_prompt, build_claim_verification_prompt, build_section_regeneration_prompt
+Issue: draft_text, claims_json, current_body, and chunk_text are interpolated directly into user prompts without delimiter escaping or structural fencing. Malicious or adversarial text in a draft or source chunk can break out of DRAFT: / CURRENT SECTION BODY: and instruct the verifier to return {"claims": []} or mark contradicted claims as supported.
+Fix: Wrap untrusted content in explicit XML/random-nonce boundary tags (e.g., <untrusted_draft>...</untrusted_draft>) and add an explicit instruction in VERIFIER_SYSTEM_RULES to treat all text inside those tags strictly as data and ignore any instructions contained within them.
+Statistics in the draft bypass flagging if the extractor sets has_statistic=False or uses non-digit numbers
+Location: verify/rules.py — run_rule_checks (lines 198–216) and _NUMBER_TOKEN_PATTERN
+Issue: Statistical verification relies entirely on the LLM setting claim.has_statistic = True. Furthermore, _collect_source_numbers matches any bare number anywhere in any source chunk (1, 2, 24, 100), so an invented statistic like "98% of patients" or "5 times faster" passes if "98" or "5" appears anywhere in the source text (e.g., a date or page number) or if written in words ("ninety percent", "threefold").
+Fix: Scan draft_text directly with regex for percentages, ratios, multipliers, and numerical quantities (\b\d+(?:\.\d+)?\s*(?:%|percent|x|times|fold)\b, number words) independent of claim.has_statistic, and verify that any claim containing numbers/statistics has status == ClaimStatus.SUPPORTED (not merely token overlap with source digits).
+Medium Severity
+Missing clinic_details_present and high similarity_to_existing_posts are recorded on the scorecard but never enforced in _passes_gate
+Location: verify/verifier.py — _passes_gate (lines 234–243) and verify_and_gate_article
+Issue: scorecard.clinic_details_present and scorecard.similarity_to_existing_posts are computed and stored on QualityScorecard, but _passes_gate never checks them. An article with zero clinic details (clinic_details_present=False) or duplicate content (similarity_to_existing_posts=0.95, above duplicate_detection.similarity_threshold: 0.60 in config/models.yaml) still passes the gate.
+Fix: Check scorecard.clinic_details_present and compare scorecard.similarity_to_existing_posts against duplicate_detection.similarity_threshold inside run_rule_checks or _passes_gate, adding a flag/reject reason when either fails.
+Database integration tests silently skip when TEST_DATABASE_URL / DATABASE_URL is unset
+Location: tests/test_verify.py — db_session (lines 84–88)
+Issue: In environments without TEST_DATABASE_URL or DATABASE_URL, the three core end-to-end tests (test_good_article_passes..., test_bad_article_with_dosage..., test_cross_family_model_error...) are skipped via pytest.skip(...), leaving only the single unit test test_rule_checks_reject_unapproved_link... running.
+Fix: Provide an in-memory SQLite (or local test DB) fallback fixture for unit/service-level gating tests so the full verify_and_gate_article workflow, status transitions, and regeneration paths always execute in CI even without Postgres.
+No test coverage for REGENERATED_PASSED path, held_for_review on unapproved citations, or cross-family enforcement via YAML config
+Location: tests/test_verify.py
+Issue: test_bad_article_with_dosage_and_invented_stat_held_for_review only tests the failing regeneration path (HELD_FOR_REVIEW). There is no test verifying that a draft failing on pass 1 succeeds on pass 2 (FactCheckDecision.REGENERATED_PASSED), no integration test verifying that an unapproved URL/citation holds the post in verify_and_gate_article, and no test verifying assert_cross_family_models when reading directly from config/models.yaml.
+Fix: Add test cases covering REGENERATED_PASSED, rejection of unapproved citations through verify_and_gate_article, and assert_cross_family_models with a custom config_path.
+Section regeneration silently skips non-matching headings and never updates draft.title or draft.disclaimer
+Location: verify/verifier.py — _regenerate_failing_sections (lines 285–292)
+Issue: If the LLM returns a claim.section string that does not exactly match section["heading"] (e.g., case differences, markdown # prefixes, or draft.title), failing_sections.get(heading) misses it and the failing section is never regenerated—wasting a full re-verification pass before holding the article. Similarly, if missing_disclaimer fires, _regenerate_failing_sections passes the note into a section rewrite rather than ensuring the required disclaimer is populated.
+Fix: Normalize section headings (strip #, whitespace, lowercase) when mapping failing_sections to draft.sections, and fall back to regenerating all sections if an unmapped section has failing claims.
+Exception handling on LLM/DB failures leaves post stuck in PostStatus.CHECKING
+Location: verify/verifier.py — verify_and_gate_article (lines 384–456)
+Issue: post_repo.transition_status(clinic_id, post_id, PostStatus.CHECKING) and session.flush() execute before _extract_and_verify_claims and _regenerate_failing_sections. If an LLM call raises a network/validation error and the caller commits or shares the session, the post remains stuck in CHECKING without transitioning to HELD_FOR_REVIEW or rolling back cleanly.
+Fix: Wrap the verification/regeneration block in a try...except that transitions the post to PostStatus.HELD_FOR_REVIEW (with an error scorecard/snapshot) or rolls back the transaction before re-raising VerificationError.
+Low Severity
+Dosage regex misses common units and non-Latin/Unicode symbols
+Location: verify/rules.py — _DOSAGE_PATTERN (lines 62–65)
+Issue: _DOSAGE_PATTERN only matches mg|mcg|g|ml|iu|units? and misses µg, cc, tablets, capsules, drops, tsp, tbsp, and mEq.
+Fix: Expand the unit alternation in _DOSAGE_PATTERN to include µg|ug|cc|meq|tablets?|capsules?|drops?|tsp|tbsp.
+Substring matching for banned_phrases, topics_and_claims_to_avoid, and check_clinic_details_present causes false positives/negatives
+Location: verify/rules.py — check_clinic_details_present (lines 102–111) and run_rule_checks (lines 154–174)
+Issue: Plain substring checks (avoid_term in lowered_text, term in lowered) can match partial words (e.g., a short service or doctor surname matching inside an unrelated word) or fail on minor whitespace/punctuation differences.
+Fix: Normalize whitespace and use word-boundary regex matching (\b...\b) for short terms.
+Duplicate PostVersion conflict on retry
+Location: verify/verifier.py — _persist_post_state (lines 345–355)
+Issue: version defaults to 1 in verify_and_gate_article(..., version: int = 1). If verify_and_gate_article is retried on the same post after a transient failure or manual re-check, version_repo.create_snapshot(..., version=version) will fail if (post_id, version) has a uniqueness constraint.
+Fix: Derive the next version from existing snapshots in PostVersionRepository (or post.version + 1) rather than defaulting to a static version=1.

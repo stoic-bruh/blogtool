@@ -1,0 +1,4 @@
+Task 10 mechanical alignments (per AGENTS.md):
+1. `verify/rules.py`: Converted `RetrievedChunkLike` and `ClinicProfileLike` Protocol attributes to `@property` so read-only `RetrievedChunk` and `ClinicProfile` satisfy the Protocols covariantly under strict `mypy`.
+2. `verify/verifier.py`: Imported `LLMProvider` from `llm.providers` (instead of `llm.client`), typed `LLMCallerFn = Callable[..., Any]` to match overloaded `llm.client.call`, and added explicit `None` guard when calling `clinic_repo.get_profile(clinic_id)`.
+3. `tests/test_verify.py`: Replaced non-existent `FakeLLMProvider(provider_name=..., model_name=..., responses=...)` with `_SequenceLLMProvider` matching `llm.providers.LLMProvider`; aligned `ClinicProfileCreate` / `ClinicRepository.create_with_profile` and `Post` ORM constructor fields to the real Task 2/5 schemas; converted `_ClinicStub` to `@dataclass` and `Iterator` import to `collections.abc`.
