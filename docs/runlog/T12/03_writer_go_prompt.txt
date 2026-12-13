@@ -1,0 +1,10 @@
+Approved. Answers to your questions:
+
+1. **Bridge secret storage:** Support `BridgePublisher` taking `(bridge_url, bridge_secret, clinic_id=...)` AND a factory/helper that loads `bridge_url` and decrypts `bridge_secret` from `ClinicProfile` / `ClinicRepository` via `decrypt_bridge_secret` (`BRIDGE_ENCRYPTION_KEY`). Never store hosting/cPanel passwords.
+2. **Action & payload contract:** Use JSON POST requests signed with HMAC-SHA256 over the exact raw request body, sending `X-Signature`, `X-Timestamp` (Unix epoch seconds), and `X-Nonce` headers. Actions: `publish`, `update`, `unpublish`, plus `verify` (checking the live public URL `/blog/<slug>/index.html` or `/blog/<slug>/`). Blog index at `/blog/index.html` and sitemap at `/blog/sitemap.xml`.
+3. **Nonce persistence in PHP:** Yes, store used nonces (with timestamps, pruning entries older than 5 minutes) in a non-public state directory outside the public web root (configurable via env var / non-public path).
+4. **Placeholder syntax & FAQ JSON-LD:** Use `{{TITLE}}`, `{{META_DESCRIPTION}}`, `{{CANONICAL_URL}}`, `{{BODY_HTML}}`, `{{JSON_LD}}` in `bridge/template.html`. Always emit `BlogPosting` JSON-LD, and emit `FAQPage` JSON-LD when FAQ items are provided.
+5. **Database logging:** Leave `PublishLogRepository` and `PostStatus` transitions to the caller/Task 13 publish worker. Use Python stdlib (`urllib.request`, `hmac`, `hashlib`, `secrets`, `time`) so no new runtime dependencies are needed.
+6. **PHP CLI:** `PHP 8.6.0` is available (`shutil.which("php")` or `C:\php\php.exe`), so tests against `php -S` must run and assert real behavior (no mocking the bridge).
+
+Now write the tests and the code, following the output format exactly. Every file complete, path on its own line above each code block, then the commands to run. Remember: Python 3.12, typed, small functions, `ruff check .`, `ruff format --check .`, `mypy`, and `pytest` must pass.

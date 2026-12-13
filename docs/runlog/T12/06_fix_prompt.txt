@@ -1,0 +1,12 @@
+The operator ran the commands against PHP 8.6.0. Real output:
+
+1. **`bridge/bridge.php` (`HTTP 200: Bridge returned invalid JSON response`)**:
+   In PHP 8.6, `mb_convert_encoding($wrapped, 'HTML-ENTITIES', 'UTF-8')` in `sanitize_html` is deprecated (or emits output before `send_json`), corrupting the JSON response. Use `'<?xml encoding="utf-8" ?>' . $wrapped` (or `DOMDocument::loadHTML` with UTF-8 meta/XML declaration without `mb_convert_encoding(..., 'HTML-ENTITIES', ...)`). Also ensure `display_errors` is off or errors don't leak into JSON stdout.
+2. **`publish/publisher.py` (`mypy`)**:
+   `ClinicProfile` does NOT have `bridge_secret_encrypted`; the ORM model `app.db.models.Clinic` (returned by `ClinicRepository.get_by_id`) has `bridge_url: str` and `bridge_secret_encrypted: str`. Update `ClinicReader` / `ClinicBridgeRecord` Protocol to require `bridge_url: str | None` and `bridge_secret_encrypted: str | None` (matching `app.db.models.Clinic`).
+3. **`tests/test_publisher_bridge.py` (`mypy` & `ValidationError`)**:
+   Update `test_build_bridge_publisher_for_clinic_decrypts_secret` so `_FakeRepo.get_by_id` returns an object matching `ClinicReader` (e.g. a small `@dataclass` or `Clinic(...)` ORM instance with `bridge_url` and `bridge_secret_encrypted`).
+4. **`publish/__init__.py` (`ruff`)**:
+   Sort imports alphabetically (`Publisher` before `PublishPayload`).
+
+Find the root cause first and state it in two lines. Then give the minimum fix as complete files (`publish/__init__.py`, `publish/publisher.py`, `bridge/bridge.php`, `tests/test_publisher_bridge.py`), in the same output format, plus the commands to re-run. Do not weaken or delete tests.

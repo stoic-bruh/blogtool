@@ -1,0 +1,25 @@
+Task Restatement
+Implement a Python Publisher interface supporting publish, update, unpublish, and verify operations for clinic blog posts.
+Build a signed bridge client in Python that signs request payloads with HMAC-SHA256 and transmits signature, timestamp, and one-time nonce headers.
+Build a standalone bridge.php endpoint on the clinic site using a secret stored outside the public web root, enforcing constant-time signature verification, a 5-minute timestamp window, nonce replay protection, slug validation (^[a-z0-9-]{3,80}$), HTML tag allowlisting, and request size limits.
+Have bridge.php render /blog/<slug>/index.html from template.html (with placeholders for title, meta description, canonical URL, body, and BlogPosting + FAQPage JSON-LD) while maintaining the blog index page and sitemap.
+Support update, unpublish, and live verification returning the public URL, verified by tests against PHP's built-in server without storing hosting passwords.
+
+Planned Files to Create or Change
+publish/__init__.py — Export public publisher interfaces, data models, exceptions, and bridge client classes.
+publish/publisher.py — Define Publisher protocol/ABC, publish/update/unpublish/verify payloads and results, and ClinicBridgePublisher using per-clinic decrypted bridge secrets (clinic_id-scoped).
+bridge/bridge.php — Single-file PHP bridge handling HMAC auth, replay/timestamp checks, request size guard, HTML sanitization, template rendering, index/sitemap updates, and unpublish/verify/update actions.
+bridge/template.html — HTML template with placeholders for title, meta description, canonical URL, article body, and BlogPosting / FAQPage JSON-LD.
+tests/test_publisher_bridge.py — Integration and unit tests (including tests against PHP's built-in server php -S) covering publish, update, unpublish, verify, invalid/tampered signatures, stale timestamps, replayed nonces, path-traversal/invalid slugs, HTML sanitization, and size limits.
+
+Questions
+Bridge secret storage on Python side: Should ClinicBridgePublisher read the per-clinic bridge secret from ClinicProfile (decrypted via decrypt_bridge_secret using BRIDGE_ENCRYPTION_KEY) or from an environment variable?
+Action & payload contract: What JSON request/response shape do you expect for publish, update, unpublish, and verify (e.g., action field values, canonical URL format, blog index /blog/index.html and sitemap /blog/sitemap.xml paths, and verify checking HTTP status/content or returning page metadata)?
+Nonce persistence in PHP: Since PHP's built-in server runs statelessly per request unless backed by disk/SQLite, is storing used nonces in a non-public state file/directory (e.g., outside docroot or in a dedicated state dir) acceptable?
+Placeholder syntax & FAQ JSON-LD: What exact placeholder tokens should bridge/template.html use (e.g., {{TITLE}}, {{META_DESCRIPTION}}, {{CANONICAL_URL}}, {{BODY_HTML}}, {{JSON_LD}}), and should FAQPage JSON-LD be emitted only when FAQ items are provided?
+Database logging (PublishLogRepository): Should ClinicBridgePublisher record publish/unpublish/verify attempts via PublishLogRepository (and/or PostStatus transitions), or leave DB updates to the caller/job runner?
+
+Assumptions
+PHP availability in test environment: PHP CLI (php) with php -S is installed in the test environment; tests against PHP's built-in server will skip gracefully if php is unavailable (unless required in CI).
+Secret placement: bridge.php reads its secret from a file outside the public web directory or environment variable (never hardcoded or placed in a publicly served path), and no hosting/cPanel/FTP passwords are stored anywhere.
+Tenant isolation: Every Python-side publisher call and repository access is scoped by clinic_id, and no extra features or external dependencies beyond the project stack are added.

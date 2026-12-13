@@ -1,0 +1,1334 @@
+﻿You are a security-minded code reviewer. This code was written by someone else. Do not rewrite it. List problems by severity (high, medium, low), each with the file, the line or function, and how to fix it. If you find nothing in a category, say so.
+
+Check: every query scoped by clinic_id; secrets never logged or stored in plain text; signatures compared in constant time; timestamps and nonces checked; inputs validated (slugs, sizes); errors not swallowed; retries safe to repeat; tests assert real behaviour and are not trivially passing; any API parameter or library function that looks invented.
+
+TASK-SPECIFIC FOCUS
+- T12 (bridge): HMAC compared in constant time; timestamp and nonce enforced; slug validated; no path traversal; HTML sanitised; request size limited; no hosting passwords stored.
+- All tasks: errors not swallowed; tests assert real behaviour; no invented library functions or API parameters.
+
+TASK SPEC
+### Task 12: Publisher interface and cPanel bridge
+
+**Build, Python side:** a Publisher interface with publish, update, unpublish and verify. A bridge client signs each request body with HMAC-SHA256 and sends the signature, a timestamp and a one-time nonce in headers.
+
+**Build, PHP side:** a single file ridge.php installed on the clinic site, with its own secret kept outside the public web folder. It must:
+
+- Verify the signature with a constant-time comparison.
+- Reject timestamps older than 5 minutes and reused nonces.
+- Accept only slugs matching ^[a-z0-9-]{3,80}$, and write only under /blog/.
+- Clean the HTML with an allowlist of tags.
+- Limit request size.
+- Write /blog/<slug>/index.html from 	emplate.html, which has placeholders for title, meta description, canonical URL, body and JSON-LD (BlogPosting and FAQPage).
+- Update the blog index page and a blog sitemap file.
+- Support update and unpublish, and return the public URL.
+
+**Done when:** tests against PHP's built-in server show a valid signed request creates the page, a tampered signature is rejected, an old timestamp is rejected, a path-traversal slug is rejected, and update and unpublish work. No hosting passwords are ever stored.
+
+CODE
+=== publish/__init__.py ===
+"""Publishing interfaces and HMAC-signed clinic bridge client."""
+
+from publish.publisher import (
+    BridgeAuthError,
+    BridgeHttpError,
+    BridgePublisher,
+    BridgeRequestError,
+    FaqEntry,
+    Publisher,
+    PublishPayload,
+    PublishResult,
+    UnpublishResult,
+    VerifyResult,
+    build_bridge_publisher_for_clinic,
+)
+
+__all__ = [
+    "BridgeAuthError",
+    "BridgeHttpError",
+    "BridgePublisher",
+    "BridgeRequestError",
+    "FaqEntry",
+    "PublishPayload",
+    "PublishResult",
+    "Publisher",
+    "UnpublishResult",
+    "VerifyResult",
+    "build_bridge_publisher_for_clinic",
+]
+
+=== publish/publisher.py ===
+"""Publisher protocol and HMAC-signed bridge client for clinic blogs."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import secrets
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from typing import Protocol
+from uuid import UUID
+
+from app.clinic_profile import decrypt_bridge_secret
+
+DEFAULT_TIMEOUT_SECONDS = 15.0
+MAX_PAYLOAD_BYTES = 1_048_576
+
+
+class BridgeRequestError(Exception):
+    """Base error for bridge communication failures."""
+
+
+class BridgeAuthError(BridgeRequestError):
+    """Raised when the bridge rejects authentication or request headers."""
+
+
+class BridgeHttpError(BridgeRequestError):
+    """Raised when the bridge returns an unexpected HTTP status or payload."""
+
+    def __init__(self, status_code: int, message: str) -> None:
+        self.status_code = status_code
+        super().__init__(f"HTTP {status_code}: {message}")
+
+
+@dataclass(frozen=True)
+class FaqEntry:
+    """Question and answer pair for FAQPage structured data."""
+
+    question: str
+    answer: str
+
+
+@dataclass(frozen=True)
+class PublishPayload:
+    """Payload sent to publish or update a blog article on a clinic site."""
+
+    slug: str
+    title: str
+    meta_description: str
+    body_html: str
+    canonical_url: str | None = None
+    faqs: list[FaqEntry] = field(default_factory=list)
+    published_at: str | None = None
+    author_name: str | None = None
+
+
+@dataclass(frozen=True)
+class PublishResult:
+    """Result returned after publishing or updating an article."""
+
+    slug: str
+    url: str
+    action: str
+    ok: bool = True
+
+
+@dataclass(frozen=True)
+class UnpublishResult:
+    """Result returned after unpublishing an article."""
+
+    slug: str
+    removed: bool
+    ok: bool = True
+
+
+@dataclass(frozen=True)
+class VerifyResult:
+    """Result returned when verifying a published article."""
+
+    slug: str
+    url: str
+    exists: bool
+    status_code: int | None = None
+
+
+class ClinicBridgeRecord(Protocol):
+    """Protocol for a clinic record carrying bridge URL and encrypted secret."""
+
+    @property
+    def bridge_url(self) -> str | None: ...
+
+    @property
+    def bridge_secret_encrypted(self) -> str | None: ...
+
+
+class ClinicReader(Protocol):
+    """Minimal protocol for reading a clinic record by ID."""
+
+    def get_by_id(self, clinic_id: UUID) -> ClinicBridgeRecord | None:
+        """Return clinic record for clinic_id if it exists."""
+        ...
+
+
+class Publisher(Protocol):
+    """Interface for publishing, updating, unpublishing, and verifying posts."""
+
+    def publish(self, payload: PublishPayload) -> PublishResult:
+        """Publish a new article."""
+        ...
+
+    def update(self, payload: PublishPayload) -> PublishResult:
+        """Update an existing published article."""
+        ...
+
+    def unpublish(self, slug: str) -> UnpublishResult:
+        """Remove a published article and update index/sitemap."""
+        ...
+
+    def verify(self, slug: str) -> VerifyResult:
+        """Verify that a published article is live."""
+        ...
+
+
+def sign_payload(secret: str, raw_body: bytes) -> str:
+    """Compute hex-encoded HMAC-SHA256 over the exact raw request body."""
+    return hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+
+
+class BridgePublisher:
+    """HTTP client that signs JSON requests with HMAC-SHA256 for bridge.php."""
+
+    def __init__(
+        self,
+        bridge_url: str,
+        bridge_secret: str,
+        clinic_id: UUID | None = None,
+        timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+    ) -> None:
+        cleaned_url = bridge_url.strip()
+        if not cleaned_url:
+            raise ValueError("bridge_url must not be empty")
+        if not bridge_secret:
+            raise ValueError("bridge_secret must not be empty")
+        self.bridge_url = cleaned_url
+        self._bridge_secret = bridge_secret
+        self.clinic_id = clinic_id
+        self.timeout_seconds = timeout_seconds
+
+    def publish(self, payload: PublishPayload) -> PublishResult:
+        """Publish a new article via the clinic bridge."""
+        data = self._send_action("publish", self._serialize_payload(payload))
+        return PublishResult(
+            slug=str(data.get("slug", payload.slug)),
+            url=str(data.get("url", "")),
+            action=str(data.get("action", "publish")),
+            ok=bool(data.get("ok", True)),
+        )
+
+    def update(self, payload: PublishPayload) -> PublishResult:
+        """Update an existing article via the clinic bridge."""
+        data = self._send_action("update", self._serialize_payload(payload))
+        return PublishResult(
+            slug=str(data.get("slug", payload.slug)),
+            url=str(data.get("url", "")),
+            action=str(data.get("action", "update")),
+            ok=bool(data.get("ok", True)),
+        )
+
+    def unpublish(self, slug: str) -> UnpublishResult:
+        """Unpublish an article and remove it from index and sitemap."""
+        data = self._send_action("unpublish", {"slug": slug})
+        return UnpublishResult(
+            slug=str(data.get("slug", slug)),
+            removed=bool(data.get("removed", True)),
+            ok=bool(data.get("ok", True)),
+        )
+
+    def verify(self, slug: str) -> VerifyResult:
+        """Verify an article page exists via the bridge."""
+        data = self._send_action("verify", {"slug": slug})
+        raw_status = data.get("status_code")
+        status_code = int(raw_status) if isinstance(raw_status, int) else None
+        return VerifyResult(
+            slug=str(data.get("slug", slug)),
+            url=str(data.get("url", "")),
+            exists=bool(data.get("exists", False)),
+            status_code=status_code,
+        )
+
+    def _serialize_payload(self, payload: PublishPayload) -> dict[str, object]:
+        serialized: dict[str, object] = {
+            "slug": payload.slug,
+            "title": payload.title,
+            "meta_description": payload.meta_description,
+            "body_html": payload.body_html,
+            "faqs": [{"question": faq.question, "answer": faq.answer} for faq in payload.faqs],
+        }
+        if payload.canonical_url is not None:
+            serialized["canonical_url"] = payload.canonical_url
+        if payload.published_at is not None:
+            serialized["published_at"] = payload.published_at
+        if payload.author_name is not None:
+            serialized["author_name"] = payload.author_name
+        return serialized
+
+    def _send_action(self, action: str, body_fields: dict[str, object]) -> dict[str, object]:
+        envelope: dict[str, object] = {"action": action, **body_fields}
+        if self.clinic_id is not None:
+            envelope["clinic_id"] = str(self.clinic_id)
+
+        raw_body = json.dumps(envelope, separators=(",", ":")).encode("utf-8")
+        if len(raw_body) > MAX_PAYLOAD_BYTES:
+            raise BridgeRequestError(
+                f"Request payload exceeds maximum size of {MAX_PAYLOAD_BYTES} bytes"
+            )
+
+        timestamp = str(int(time.time()))
+        nonce = secrets.token_hex(16)
+        signature = sign_payload(self._bridge_secret, raw_body)
+
+        headers = {
+            "Content-Type": "application/json; charset=utf-8",
+            "X-Signature": signature,
+            "X-Timestamp": timestamp,
+            "X-Nonce": nonce,
+        }
+        req = urllib.request.Request(
+            self.bridge_url,
+            data=raw_body,
+            headers=headers,
+            method="POST",
+        )
+
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
+                status_code = resp.getcode()
+                response_bytes = resp.read()
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")
+            if exc.code in (401, 403):
+                raise BridgeAuthError(f"Bridge rejected request ({exc.code}): {detail}") from exc
+            raise BridgeHttpError(exc.code, detail) from exc
+        except urllib.error.URLError as exc:
+            raise BridgeRequestError(f"Bridge connection failed: {exc.reason}") from exc
+
+        if status_code < 200 or status_code >= 300:
+            raise BridgeHttpError(status_code, response_bytes.decode("utf-8", errors="replace"))
+
+        try:
+            parsed = json.loads(response_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise BridgeHttpError(status_code, "Bridge returned invalid JSON response") from exc
+
+        if not isinstance(parsed, dict):
+            raise BridgeHttpError(status_code, "Bridge response JSON must be an object")
+        return parsed
+
+
+def build_bridge_publisher_for_clinic(
+    clinic_repo: ClinicReader,
+    clinic_id: UUID,
+    timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+) -> BridgePublisher:
+    """Load clinic record by clinic_id and decrypt its bridge secret."""
+    clinic = clinic_repo.get_by_id(clinic_id)
+    if clinic is None:
+        raise ValueError(f"Clinic not found for clinic_id={clinic_id}")
+    if not clinic.bridge_url:
+        raise ValueError(f"Clinic {clinic_id} has no bridge_url configured")
+    if not clinic.bridge_secret_encrypted:
+        raise ValueError(f"Clinic {clinic_id} has no bridge_secret_encrypted configured")
+
+    secret = decrypt_bridge_secret(clinic.bridge_secret_encrypted)
+    return BridgePublisher(
+        bridge_url=clinic.bridge_url,
+        bridge_secret=secret,
+        clinic_id=clinic_id,
+        timeout_seconds=timeout_seconds,
+    )
+
+=== bridge/template.html ===
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{TITLE}}</title>
+  <meta name="description" content="{{META_DESCRIPTION}}">
+  <link rel="canonical" href="{{CANONICAL_URL}}">
+  {{JSON_LD}}
+</head>
+<body>
+  <main>
+    <article>
+      <h1>{{TITLE}}</h1>
+      {{BODY_HTML}}
+    </article>
+  </main>
+</body>
+</html>
+
+=== bridge/bridge.php ===
+<?php
+declare(strict_types=1);
+
+ini_set('display_errors', '0');
+ini_set('display_startup_errors', '0');
+
+const MAX_REQUEST_BYTES = 1048576; // 1 MiB
+const MAX_TIMESTAMP_DRIFT_SECONDS = 300; // 5 minutes
+const SLUG_PATTERN = '/^[a-z0-9-]{3,80}$/';
+const ALLOWED_TAGS = '<p><h2><h3><h4><ul><ol><li><strong><em><a><br><blockquote><code><pre><table><thead><tbody><tr><th><td>';
+
+function send_json(int $status, array $payload): never
+{
+    http_response_code($status);
+    header('Content-Type: application/json; charset=utf-8');
+    echo json_encode($payload, JSON_UNESCAPED_SLASHES);
+    exit;
+}
+
+function get_secret(): ?string
+{
+    $secretFile = getenv('CLINIC_BRIDGE_SECRET_FILE');
+    if (is_string($secretFile) && $secretFile !== '') {
+        if (!is_file($secretFile) || !is_readable($secretFile)) {
+            return null;
+        }
+        $content = file_get_contents($secretFile);
+        if ($content === false) {
+            return null;
+        }
+        $trimmed = trim($content);
+        return $trimmed !== '' ? $trimmed : null;
+    }
+
+    $envSecret = getenv('CLINIC_BRIDGE_SECRET');
+    if (is_string($envSecret) && trim($envSecret) !== '') {
+        return trim($envSecret);
+    }
+
+    return null;
+}
+
+function get_docroot(): string
+{
+    $envRoot = getenv('CLINIC_BRIDGE_DOCROOT');
+    if (is_string($envRoot) && $envRoot !== '') {
+        $resolved = realpath($envRoot);
+        if ($resolved !== false) {
+            return $resolved;
+        }
+        return rtrim($envRoot, '/\\');
+    }
+
+    $serverRoot = $_SERVER['DOCUMENT_ROOT'] ?? '';
+    if (is_string($serverRoot) && $serverRoot !== '') {
+        $resolved = realpath($serverRoot);
+        if ($resolved !== false) {
+            return $resolved;
+        }
+        return rtrim($serverRoot, '/\\');
+    }
+
+    return __DIR__;
+}
+
+function get_nonce_dir(): string
+{
+    $envNonceDir = getenv('CLINIC_BRIDGE_NONCE_DIR');
+    if (is_string($envNonceDir) && $envNonceDir !== '') {
+        return rtrim($envNonceDir, '/\\');
+    }
+    return rtrim(sys_get_temp_dir(), '/\\') . DIRECTORY_SEPARATOR . 'clinic_bridge_nonces';
+}
+
+function get_template_path(): string
+{
+    $envTemplate = getenv('CLINIC_BRIDGE_TEMPLATE');
+    if (is_string($envTemplate) && $envTemplate !== '' && is_file($envTemplate)) {
+        return $envTemplate;
+    }
+    return __DIR__ . DIRECTORY_SEPARATOR . 'template.html';
+}
+
+function get_base_url(): string
+{
+    $envBase = getenv('CLINIC_BRIDGE_BASE_URL');
+    if (is_string($envBase) && trim($envBase) !== '') {
+        return rtrim(trim($envBase), '/');
+    }
+    $host = $_SERVER['HTTP_HOST'] ?? 'localhost';
+    $scheme = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https' : 'http';
+    return $scheme . '://' . $host;
+}
+
+function get_header_value(string $name): string
+{
+    $serverKey = 'HTTP_' . strtoupper(str_replace('-', '_', $name));
+    if (isset($_SERVER[$serverKey]) && is_string($_SERVER[$serverKey])) {
+        return trim($_SERVER[$serverKey]);
+    }
+    return '';
+}
+
+function validate_and_consume_nonce(string $nonce, int $now): bool
+{
+    if (!preg_match('/^[a-fA-F0-9]{16,128}$/', $nonce)) {
+        return false;
+    }
+
+    $dir = get_nonce_dir();
+    if (!is_dir($dir) && !mkdir($dir, 0700, true) && !is_dir($dir)) {
+        return false;
+    }
+
+    $storePath = $dir . DIRECTORY_SEPARATOR . 'nonces.json';
+    $fh = fopen($storePath, 'c+');
+    if ($fh === false) {
+        return false;
+    }
+
+    try {
+        if (!flock($fh, LOCK_EX)) {
+            return false;
+        }
+        rewind($fh);
+        $raw = stream_get_contents($fh);
+        $records = [];
+        if (is_string($raw) && trim($raw) !== '') {
+            $decoded = json_decode($raw, true);
+            if (is_array($decoded)) {
+                $records = $decoded;
+            }
+        }
+
+        $cutoff = $now - MAX_TIMESTAMP_DRIFT_SECONDS;
+        $pruned = [];
+        foreach ($records as $existingNonce => $ts) {
+            if (is_string($existingNonce) && is_int($ts) && $ts >= $cutoff) {
+                $pruned[$existingNonce] = $ts;
+            }
+        }
+
+        if (isset($pruned[$nonce])) {
+            return false;
+        }
+
+        $pruned[$nonce] = $now;
+        $encoded = json_encode($pruned, JSON_PRETTY_PRINT);
+        if ($encoded === false) {
+            return false;
+        }
+
+        ftruncate($fh, 0);
+        rewind($fh);
+        fwrite($fh, $encoded);
+        fflush($fh);
+        return true;
+    } finally {
+        flock($fh, LOCK_UN);
+        fclose($fh);
+    }
+}
+
+function is_valid_slug(string $slug): bool
+{
+    if (str_contains($slug, '/') || str_contains($slug, '\\') || str_contains($slug, '..')) {
+        return false;
+    }
+    return preg_match(SLUG_PATTERN, $slug) === 1;
+}
+
+function sanitize_html(string $html): string
+{
+    $stripped = strip_tags($html, ALLOWED_TAGS);
+    if (trim($stripped) === '') {
+        return '';
+    }
+
+    $dom = new DOMDocument();
+    $previousUseErrors = libxml_use_internal_errors(true);
+    $wrapped = '<!DOCTYPE html><html><body><div id="__root__">' . $stripped . '</div></body></html>';
+    $loaded = @$dom->loadHTML('<?xml encoding="utf-8" ?>' . $wrapped, LIBXML_HTML_NOIMPLIED | LIBXML_HTML_NODEFDTD);
+    libxml_clear_errors();
+    libxml_use_internal_errors($previousUseErrors);
+
+    if (!$loaded) {
+        return htmlspecialchars(strip_tags($html), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+    }
+
+    $xpath = new DOMXPath($dom);
+    foreach ($xpath->query('//script|//style|//iframe|//object|//embed|//form|//input|//meta|//link') ?: [] as $dangerous) {
+        if ($dangerous->parentNode !== null) {
+            $dangerous->parentNode->removeChild($dangerous);
+        }
+    }
+
+    foreach ($xpath->query('//@*') ?: [] as $attr) {
+        if (!$attr instanceof DOMAttr) {
+            continue;
+        }
+        $attrName = strtolower($attr->name);
+        $parentTag = $attr->ownerElement ? strtolower($attr->ownerElement->tagName) : '';
+        if (str_starts_with($attrName, 'on') || $attrName === 'style') {
+            $attr->ownerElement?->removeAttributeNode($attr);
+            continue;
+        }
+        if ($attrName === 'href' || $attrName === 'src') {
+            if ($parentTag !== 'a' || $attrName !== 'href') {
+                $attr->ownerElement?->removeAttributeNode($attr);
+                continue;
+            }
+            $val = trim($attr->value);
+            $lowerVal = strtolower($val);
+            if (
+                str_starts_with($lowerVal, 'javascript:')
+                || str_starts_with($lowerVal, 'data:')
+                || str_starts_with($lowerVal, 'vbscript:')
+            ) {
+                $attr->ownerElement?->removeAttributeNode($attr);
+            }
+        }
+    }
+
+    $root = $dom->getElementById('__root__');
+    if ($root === null) {
+        return '';
+    }
+
+    $out = '';
+    foreach ($root->childNodes as $child) {
+        $out .= $dom->saveHTML($child);
+    }
+    return $out;
+}
+
+function build_json_ld(
+    string $title,
+    string $metaDescription,
+    string $canonicalUrl,
+    string $publishedAt,
+    string $authorName,
+    array $faqs
+): string {
+    $blogPosting = [
+        '@context' => 'https://schema.org',
+        '@type' => 'BlogPosting',
+        'headline' => $title,
+        'description' => $metaDescription,
+        'mainEntityOfPage' => [
+            '@type' => 'WebPage',
+            '@id' => $canonicalUrl,
+        ],
+        'url' => $canonicalUrl,
+        'datePublished' => $publishedAt,
+        'author' => [
+            '@type' => 'Organization',
+            'name' => $authorName,
+        ],
+    ];
+
+    $scripts = [
+        '<script type="application/ld+json">'
+        . json_encode($blogPosting, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)
+        . '</script>',
+    ];
+
+    $faqEntities = [];
+    foreach ($faqs as $item) {
+        if (!is_array($item)) {
+            continue;
+        }
+        $q = trim((string)($item['question'] ?? ''));
+        $a = trim((string)($item['answer'] ?? ''));
+        if ($q !== '' && $a !== '') {
+            $faqEntities[] = [
+                '@type' => 'Question',
+                'name' => $q,
+                'acceptedAnswer' => [
+                    '@type' => 'Answer',
+                    'text' => $a,
+                ],
+            ];
+        }
+    }
+
+    if (count($faqEntities) > 0) {
+        $faqPage = [
+            '@context' => 'https://schema.org',
+            '@type' => 'FAQPage',
+            'mainEntity' => $faqEntities,
+        ];
+        $scripts[] = '<script type="application/ld+json">'
+            . json_encode($faqPage, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)
+            . '</script>';
+    }
+
+    return implode("\n  ", $scripts);
+}
+
+function ensure_blog_dir(string $docroot): string
+{
+    $blogDir = $docroot . DIRECTORY_SEPARATOR . 'blog';
+    if (!is_dir($blogDir) && !mkdir($blogDir, 0755, true) && !is_dir($blogDir)) {
+        send_json(500, ['ok' => false, 'error' => 'Failed to create /blog directory']);
+    }
+    $resolvedBlog = realpath($blogDir);
+    if ($resolvedBlog === false) {
+        send_json(500, ['ok' => false, 'error' => 'Failed to resolve /blog directory']);
+    }
+    return $resolvedBlog;
+}
+
+function resolve_post_dir(string $resolvedBlogDir, string $slug): string
+{
+    $targetDir = $resolvedBlogDir . DIRECTORY_SEPARATOR . $slug;
+    $parentReal = realpath(dirname($targetDir));
+    if ($parentReal === false || $parentReal !== $resolvedBlogDir) {
+        send_json(400, ['ok' => false, 'error' => 'Invalid slug path']);
+    }
+    return $targetDir;
+}
+
+function load_manifest(string $resolvedBlogDir): array
+{
+    $manifestPath = $resolvedBlogDir . DIRECTORY_SEPARATOR . '.posts_manifest.json';
+    if (!is_file($manifestPath)) {
+        return [];
+    }
+    $raw = file_get_contents($manifestPath);
+    if ($raw === false || trim($raw) === '') {
+        return [];
+    }
+    $decoded = json_decode($raw, true);
+    return is_array($decoded) ? $decoded : [];
+}
+
+function save_manifest_and_feeds(string $resolvedBlogDir, array $entries, string $baseUrl): void
+{
+    $manifestPath = $resolvedBlogDir . DIRECTORY_SEPARATOR . '.posts_manifest.json';
+    ksort($entries);
+    file_put_contents($manifestPath, json_encode($entries, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
+
+    $itemsHtml = [];
+    $sitemapUrls = [];
+    foreach ($entries as $slug => $meta) {
+        if (!is_array($meta)) {
+            continue;
+        }
+        $title = htmlspecialchars((string)($meta['title'] ?? $slug), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+        $desc = htmlspecialchars((string)($meta['description'] ?? ''), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+        $url = htmlspecialchars((string)($meta['url'] ?? ($baseUrl . '/blog/' . $slug . '/index.html')), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+        $itemsHtml[] = "      <li><a href=\"{$url}\">{$title}</a><p>{$desc}</p></li>";
+
+        $sitemapUrls[] = "  <url>\n    <loc>{$url}</loc>\n  </url>";
+    }
+
+    $indexHtml = "<!doctype html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <title>Clinic Blog</title>\n</head>\n<body>\n  <main>\n    <h1>Clinic Blog</h1>\n    <ul>\n"
+        . implode("\n", $itemsHtml)
+        . "\n    </ul>\n  </main>\n</body>\n</html>\n";
+    file_put_contents($resolvedBlogDir . DIRECTORY_SEPARATOR . 'index.html', $indexHtml);
+
+    $sitemapXml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n"
+        . implode("\n", $sitemapUrls)
+        . "\n</urlset>\n";
+    file_put_contents($resolvedBlogDir . DIRECTORY_SEPARATOR . 'sitemap.xml', $sitemapXml);
+}
+
+function delete_directory_recursive(string $dir): void
+{
+    if (!is_dir($dir)) {
+        return;
+    }
+    $items = scandir($dir);
+    if ($items === false) {
+        return;
+    }
+    foreach ($items as $item) {
+        if ($item === '.' || $item === '..') {
+            continue;
+        }
+        $path = $dir . DIRECTORY_SEPARATOR . $item;
+        if (is_dir($path) && !is_link($path)) {
+            delete_directory_recursive($path);
+        } else {
+            @unlink($path);
+        }
+    }
+    @rmdir($dir);
+}
+
+if (($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'POST') {
+    send_json(405, ['ok' => false, 'error' => 'Method not allowed']);
+}
+
+$contentLengthHeader = $_SERVER['CONTENT_LENGTH'] ?? null;
+if (is_numeric($contentLengthHeader) && (int)$contentLengthHeader > MAX_REQUEST_BYTES) {
+    send_json(413, ['ok' => false, 'error' => 'Request body too large']);
+}
+
+$rawBody = file_get_contents('php://input');
+if ($rawBody === false) {
+    send_json(400, ['ok' => false, 'error' => 'Unable to read request body']);
+}
+if (strlen($rawBody) > MAX_REQUEST_BYTES) {
+    send_json(413, ['ok' => false, 'error' => 'Request body too large']);
+}
+
+$secret = get_secret();
+if ($secret === null) {
+    send_json(500, ['ok' => false, 'error' => 'Bridge secret not configured']);
+}
+
+$signature = get_header_value('X-Signature');
+$timestampRaw = get_header_value('X-Timestamp');
+$nonce = get_header_value('X-Nonce');
+
+if ($signature === '' || $timestampRaw === '' || $nonce === '') {
+    send_json(401, ['ok' => false, 'error' => 'Missing authentication headers']);
+}
+
+if (!preg_match('/^-?\d+$/', $timestampRaw)) {
+    send_json(401, ['ok' => false, 'error' => 'Invalid timestamp header']);
+}
+
+$now = time();
+$timestamp = (int)$timestampRaw;
+if (abs($now - $timestamp) > MAX_TIMESTAMP_DRIFT_SECONDS) {
+    send_json(401, ['ok' => false, 'error' => 'Timestamp outside allowed window']);
+}
+
+$expectedSignature = hash_hmac('sha256', $rawBody, $secret);
+if (!hash_equals($expectedSignature, strtolower($signature))) {
+    send_json(401, ['ok' => false, 'error' => 'Invalid signature']);
+}
+
+if (!validate_and_consume_nonce($nonce, $now)) {
+    send_json(409, ['ok' => false, 'error' => 'Nonce already used or invalid']);
+}
+
+$payload = json_decode($rawBody, true);
+if (!is_array($payload)) {
+    send_json(400, ['ok' => false, 'error' => 'Invalid JSON payload']);
+}
+
+$action = (string)($payload['action'] ?? '');
+$slug = (string)($payload['slug'] ?? '');
+
+if (!is_valid_slug($slug)) {
+    send_json(400, ['ok' => false, 'error' => 'Invalid slug format']);
+}
+
+$docroot = get_docroot();
+$resolvedBlogDir = ensure_blog_dir($docroot);
+$baseUrl = get_base_url();
+$postDir = resolve_post_dir($resolvedBlogDir, $slug);
+$postIndexPath = $postDir . DIRECTORY_SEPARATOR . 'index.html';
+$publicUrl = $baseUrl . '/blog/' . $slug . '/index.html';
+
+if ($action === 'verify') {
+    $exists = is_file($postIndexPath);
+    send_json(200, [
+        'ok' => true,
+        'action' => 'verify',
+        'slug' => $slug,
+        'url' => $publicUrl,
+        'exists' => $exists,
+        'status_code' => $exists ? 200 : 404,
+    ]);
+}
+
+if ($action === 'unpublish') {
+    delete_directory_recursive($postDir);
+    $entries = load_manifest($resolvedBlogDir);
+    $removed = isset($entries[$slug]);
+    unset($entries[$slug]);
+    save_manifest_and_feeds($resolvedBlogDir, $entries, $baseUrl);
+    send_json(200, [
+        'ok' => true,
+        'action' => 'unpublish',
+        'slug' => $slug,
+        'url' => $publicUrl,
+        'removed' => $removed || !is_file($postIndexPath),
+    ]);
+}
+
+if ($action !== 'publish' && $action !== 'update') {
+    send_json(400, ['ok' => false, 'error' => 'Unsupported action']);
+}
+
+$title = trim((string)($payload['title'] ?? ''));
+$metaDescription = trim((string)($payload['meta_description'] ?? ''));
+$bodyHtmlRaw = (string)($payload['body_html'] ?? '');
+$canonicalUrl = trim((string)($payload['canonical_url'] ?? ''));
+if ($canonicalUrl === '') {
+    $canonicalUrl = $publicUrl;
+}
+$publishedAt = trim((string)($payload['published_at'] ?? ''));
+if ($publishedAt === '') {
+    $publishedAt = gmdate('c', $now);
+}
+$authorName = trim((string)($payload['author_name'] ?? ''));
+if ($authorName === '') {
+    $authorName = 'Clinic Editorial Team';
+}
+$faqs = is_array($payload['faqs'] ?? null) ? $payload['faqs'] : [];
+
+if ($title === '' || $bodyHtmlRaw === '') {
+    send_json(400, ['ok' => false, 'error' => 'title and body_html are required']);
+}
+
+$templatePath = get_template_path();
+$template = file_get_contents($templatePath);
+if ($template === false) {
+    send_json(500, ['ok' => false, 'error' => 'Failed to read template.html']);
+}
+
+if (!is_dir($postDir) && !mkdir($postDir, 0755, true) && !is_dir($postDir)) {
+    send_json(500, ['ok' => false, 'error' => 'Failed to create post directory']);
+}
+
+$cleanBodyHtml = sanitize_html($bodyHtmlRaw);
+$jsonLdHtml = build_json_ld(
+    $title,
+    $metaDescription,
+    $canonicalUrl,
+    $publishedAt,
+    $authorName,
+    $faqs
+);
+
+$rendered = strtr($template, [
+    '{{TITLE}}' => htmlspecialchars($title, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'),
+    '{{META_DESCRIPTION}}' => htmlspecialchars($metaDescription, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'),
+    '{{CANONICAL_URL}}' => htmlspecialchars($canonicalUrl, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'),
+    '{{BODY_HTML}}' => $cleanBodyHtml,
+    '{{JSON_LD}}' => $jsonLdHtml,
+]);
+
+if (file_put_contents($postIndexPath, $rendered) === false) {
+    send_json(500, ['ok' => false, 'error' => 'Failed to write post index.html']);
+}
+
+$entries = load_manifest($resolvedBlogDir);
+$entries[$slug] = [
+    'slug' => $slug,
+    'title' => $title,
+    'description' => $metaDescription,
+    'url' => $publicUrl,
+];
+save_manifest_and_feeds($resolvedBlogDir, $entries, $baseUrl);
+
+send_json(200, [
+    'ok' => true,
+    'action' => $action,
+    'slug' => $slug,
+    'url' => $publicUrl,
+]);
+
+=== tests/test_publisher_bridge.py ===
+"""Tests for Publisher interface, signed BridgePublisher, and bridge.php."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import shutil
+import socket
+import subprocess
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Iterator
+from dataclasses import dataclass
+from pathlib import Path
+from uuid import UUID, uuid4
+
+import pytest
+from cryptography.fernet import Fernet
+
+from app.clinic_profile import BRIDGE_ENCRYPTION_ENV_VAR
+from publish.publisher import (
+    BridgeAuthError,
+    BridgeHttpError,
+    BridgePublisher,
+    FaqEntry,
+    PublishPayload,
+    build_bridge_publisher_for_clinic,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+BRIDGE_PHP_PATH = REPO_ROOT / "bridge" / "bridge.php"
+TEMPLATE_HTML_PATH = REPO_ROOT / "bridge" / "template.html"
+
+
+@dataclass(frozen=True)
+class _FakeClinicRecord:
+    bridge_url: str | None
+    bridge_secret_encrypted: str | None
+
+
+def _find_php_binary() -> str | None:
+    env_php = os.environ.get("PHP_BINARY")
+    if env_php and Path(env_php).is_file():
+        return env_php
+    found = shutil.which("php")
+    if found:
+        return found
+    windows_php = Path(r"C:\php\php.exe")
+    if windows_php.is_file():
+        return str(windows_php)
+    return None
+
+
+def _get_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _wait_for_server(port: int, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                return
+        except OSError:
+            time.sleep(0.05)
+    raise RuntimeError(f"PHP built-in server did not start on port {port}")
+
+
+@pytest.fixture()
+def php_bridge_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[dict[str, object]]:
+    """Start PHP's built-in server serving bridge.php with out-of-docroot secret."""
+    php_bin = _find_php_binary()
+    if php_bin is None:
+        pytest.skip("PHP CLI binary not found")
+
+    outside_dir = tmp_path / "outside_webroot"
+    outside_dir.mkdir()
+    secret_file = outside_dir / "bridge_secret.key"
+    bridge_secret = "super-secret-clinic-bridge-key-12345"
+    secret_file.write_text(bridge_secret, encoding="utf-8")
+
+    nonce_dir = outside_dir / "nonces"
+    nonce_dir.mkdir()
+
+    docroot = tmp_path / "public_html"
+    docroot.mkdir()
+    shutil.copy2(BRIDGE_PHP_PATH, docroot / "bridge.php")
+    shutil.copy2(TEMPLATE_HTML_PATH, docroot / "template.html")
+
+    port = _get_free_port()
+    base_url = f"http://127.0.0.1:{port}"
+    bridge_url = f"{base_url}/bridge.php"
+
+    env = os.environ.copy()
+    env["CLINIC_BRIDGE_SECRET_FILE"] = str(secret_file)
+    env["CLINIC_BRIDGE_NONCE_DIR"] = str(nonce_dir)
+    env["CLINIC_BRIDGE_DOCROOT"] = str(docroot)
+    env["CLINIC_BRIDGE_TEMPLATE"] = str(docroot / "template.html")
+    env["CLINIC_BRIDGE_BASE_URL"] = base_url
+
+    proc = subprocess.Popen(
+        [php_bin, "-S", f"127.0.0.1:{port}", "-t", str(docroot)],
+        cwd=str(docroot),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        _wait_for_server(port)
+        yield {
+            "bridge_url": bridge_url,
+            "base_url": base_url,
+            "secret": bridge_secret,
+            "docroot": docroot,
+        }
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+def _post_raw_signed(
+    url: str,
+    raw_body: bytes,
+    secret: str,
+    timestamp: int | None = None,
+    nonce: str = "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+    tamper_signature: bool = False,
+) -> tuple[int, dict[str, object]]:
+    ts = int(time.time()) if timestamp is None else timestamp
+    sig = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+    if tamper_signature:
+        sig = "0" * len(sig)
+
+    req = urllib.request.Request(
+        url,
+        data=raw_body,
+        headers={
+            "Content-Type": "application/json",
+            "X-Signature": sig,
+            "X-Timestamp": str(ts),
+            "X-Nonce": nonce,
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            return resp.getcode(), json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        return exc.code, json.loads(body)
+
+
+def test_publish_update_verify_and_unpublish_flow(
+    php_bridge_server: dict[str, object],
+) -> None:
+    bridge_url = str(php_bridge_server["bridge_url"])
+    secret = str(php_bridge_server["secret"])
+    docroot = Path(str(php_bridge_server["docroot"]))
+    clinic_id = uuid4()
+
+    publisher = BridgePublisher(
+        bridge_url=bridge_url,
+        bridge_secret=secret,
+        clinic_id=clinic_id,
+    )
+
+    payload = PublishPayload(
+        slug="knee-pain-relief-guide",
+        title="Knee Pain Relief Guide",
+        meta_description="Evidence-based exercises for mild knee stiffness.",
+        body_html=(
+            "<p>Gentle quad sets help.</p>"
+            "<script>alert('xss')</script>"
+            "<a href='javascript:evil()' onclick='hack()'>Bad Link</a>"
+            "<a href='https://example.org/guide'>Safe Link</a>"
+        ),
+        faqs=[
+            FaqEntry(
+                question="How often should I do quad sets?",
+                answer="Once or twice daily as tolerated.",
+            )
+        ],
+    )
+
+    pub_res = publisher.publish(payload)
+    assert pub_res.ok is True
+    assert pub_res.slug == "knee-pain-relief-guide"
+    assert pub_res.url.endswith("/blog/knee-pain-relief-guide/index.html")
+
+    post_file = docroot / "blog" / "knee-pain-relief-guide" / "index.html"
+    assert post_file.is_file()
+    html_content = post_file.read_text(encoding="utf-8")
+    assert "Knee Pain Relief Guide" in html_content
+    assert "Evidence-based exercises for mild knee stiffness." in html_content
+    assert "Gentle quad sets help." in html_content
+    assert "<script>" not in html_content
+    assert "javascript:" not in html_content
+    assert "onclick=" not in html_content
+    assert "https://example.org/guide" in html_content
+    assert '"@type":"BlogPosting"' in html_content
+    assert '"@type":"FAQPage"' in html_content
+
+    index_html = (docroot / "blog" / "index.html").read_text(encoding="utf-8")
+    assert "/blog/knee-pain-relief-guide/index.html" in index_html
+
+    sitemap_xml = (docroot / "blog" / "sitemap.xml").read_text(encoding="utf-8")
+    assert "/blog/knee-pain-relief-guide/index.html" in sitemap_xml
+
+    verify_res = publisher.verify("knee-pain-relief-guide")
+    assert verify_res.exists is True
+    assert verify_res.status_code == 200
+
+    updated_payload = PublishPayload(
+        slug="knee-pain-relief-guide",
+        title="Updated Knee Pain Relief Guide",
+        meta_description="Updated guidance for knee mobility.",
+        body_html="<p>Updated physical therapy notes.</p>",
+        faqs=[],
+    )
+    upd_res = publisher.update(updated_payload)
+    assert upd_res.ok is True
+    updated_html = post_file.read_text(encoding="utf-8")
+    assert "Updated Knee Pain Relief Guide" in updated_html
+    assert "Updated physical therapy notes." in updated_html
+    assert '"@type":"FAQPage"' not in updated_html
+
+    unpub_res = publisher.unpublish("knee-pain-relief-guide")
+    assert unpub_res.ok is True
+    assert unpub_res.removed is True
+    assert not post_file.exists()
+
+    verify_after = publisher.verify("knee-pain-relief-guide")
+    assert verify_after.exists is False
+
+    index_after = (docroot / "blog" / "index.html").read_text(encoding="utf-8")
+    assert "/blog/knee-pain-relief-guide/index.html" not in index_after
+    sitemap_after = (docroot / "blog" / "sitemap.xml").read_text(encoding="utf-8")
+    assert "/blog/knee-pain-relief-guide/index.html" not in sitemap_after
+
+
+def test_rejects_tampered_signature_old_timestamp_and_replayed_nonce(
+    php_bridge_server: dict[str, object],
+) -> None:
+    bridge_url = str(php_bridge_server["bridge_url"])
+    secret = str(php_bridge_server["secret"])
+
+    body = json.dumps(
+        {
+            "action": "verify",
+            "slug": "dental-checkup-tips",
+        }
+    ).encode("utf-8")
+
+    tampered_status, _ = _post_raw_signed(
+        bridge_url,
+        body,
+        secret,
+        nonce="11111111111111112222222222222222",
+        tamper_signature=True,
+    )
+    assert tampered_status == 401
+
+    stale_ts = int(time.time()) - 360
+    stale_status, _ = _post_raw_signed(
+        bridge_url,
+        body,
+        secret,
+        timestamp=stale_ts,
+        nonce="33333333333333334444444444444444",
+    )
+    assert stale_status == 401
+
+    replay_nonce = "55555555555555556666666666666666"
+    first_status, _ = _post_raw_signed(
+        bridge_url,
+        body,
+        secret,
+        nonce=replay_nonce,
+    )
+    assert first_status == 200
+
+    replay_status, _ = _post_raw_signed(
+        bridge_url,
+        body,
+        secret,
+        nonce=replay_nonce,
+    )
+    assert replay_status == 409
+
+
+def test_rejects_path_traversal_and_invalid_slugs(
+    php_bridge_server: dict[str, object],
+) -> None:
+    bridge_url = str(php_bridge_server["bridge_url"])
+    secret = str(php_bridge_server["secret"])
+
+    for idx, bad_slug in enumerate(
+        ["../etc/passwd", "..\\windows\\win.ini", "ab", "UPPERCASE_SLUG", "a" * 81]
+    ):
+        raw_body = json.dumps(
+            {
+                "action": "publish",
+                "slug": bad_slug,
+                "title": "Test",
+                "meta_description": "Desc",
+                "body_html": "<p>Body</p>",
+            }
+        ).encode("utf-8")
+        status, _ = _post_raw_signed(
+            bridge_url,
+            raw_body,
+            secret,
+            nonce=f"abcdef0123456789abcdef012345678{idx}",
+        )
+        assert status == 400
+
+
+def test_rejects_oversized_request_body(
+    php_bridge_server: dict[str, object],
+) -> None:
+    bridge_url = str(php_bridge_server["bridge_url"])
+    secret = str(php_bridge_server["secret"])
+
+    huge_html = "<p>" + ("x" * 1_100_000) + "</p>"
+    raw_body = json.dumps(
+        {
+            "action": "publish",
+            "slug": "oversized-post-test",
+            "title": "Oversized Post",
+            "meta_description": "Too big",
+            "body_html": huge_html,
+        }
+    ).encode("utf-8")
+
+    status, _ = _post_raw_signed(
+        bridge_url,
+        raw_body,
+        secret,
+        nonce="99999999999999998888888888888888",
+    )
+    assert status == 413
+
+
+def test_build_bridge_publisher_for_clinic_decrypts_secret(
+    php_bridge_server: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bridge_url = str(php_bridge_server["bridge_url"])
+    secret = str(php_bridge_server["secret"])
+    key = Fernet.generate_key().decode("utf-8")
+    monkeypatch.setenv(BRIDGE_ENCRYPTION_ENV_VAR, key)
+    encrypted = Fernet(key.encode("utf-8")).encrypt(secret.encode("utf-8")).decode("utf-8")
+
+    target_clinic_id = uuid4()
+    record = _FakeClinicRecord(
+        bridge_url=bridge_url,
+        bridge_secret_encrypted=encrypted,
+    )
+
+    class _FakeRepo:
+        def get_by_id(self, clinic_id: UUID) -> _FakeClinicRecord | None:
+            if clinic_id == target_clinic_id:
+                return record
+            return None
+
+    pub = build_bridge_publisher_for_clinic(_FakeRepo(), target_clinic_id)
+    res = pub.publish(
+        PublishPayload(
+            slug="shoulder-mobility-routine",
+            title="Shoulder Mobility Routine",
+            meta_description="Daily range-of-motion exercises.",
+            body_html="<p>Pendulum swings ease tension.</p>",
+        )
+    )
+    assert res.ok is True
+    assert res.url.endswith("/blog/shoulder-mobility-routine/index.html")
+
+
+def test_bridge_publisher_raises_auth_error_on_bad_secret(
+    php_bridge_server: dict[str, object],
+) -> None:
+    bridge_url = str(php_bridge_server["bridge_url"])
+    bad_pub = BridgePublisher(
+        bridge_url=bridge_url,
+        bridge_secret="wrong-secret",
+        clinic_id=uuid4(),
+    )
+    with pytest.raises(BridgeAuthError):
+        bad_pub.verify("any-valid-slug")
+
+
+def test_bridge_publisher_raises_http_error_on_invalid_slug(
+    php_bridge_server: dict[str, object],
+) -> None:
+    bridge_url = str(php_bridge_server["bridge_url"])
+    secret = str(php_bridge_server["secret"])
+    pub = BridgePublisher(bridge_url=bridge_url, bridge_secret=secret)
+    with pytest.raises(BridgeHttpError) as exc_info:
+        pub.verify("../bad-slug")
+    assert exc_info.value.status_code == 400
+

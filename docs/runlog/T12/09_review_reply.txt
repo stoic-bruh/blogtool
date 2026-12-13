@@ -1,0 +1,57 @@
+High Severity
+Unauthenticated / un-scoped clinic_id verification on bridge.php
+Location: bridge/bridge.php (top-level request handler, lines ~348–375) and publish/publisher.py (BridgePublisher._send_action, lines ~195–197).
+Issue: BridgePublisher sends clinic_id inside the JSON payload when configured, but bridge.php completely ignores clinic_id (and has no configured CLINIC_ID check). If multiple clinics share a host, misconfigure a bridge_url, or reuse a secret, a request signed for Clinic A will write/overwrite/delete posts on Clinic B's site.
+Fix: Support an expected clinic identifier on the PHP side (e.g., CLINIC_BRIDGE_CLINIC_ID env var or file) and reject requests with 403 when clinic_id is configured on the bridge and does not match $payload['clinic_id'] in constant time.
+Signature is not bound to X-Timestamp, X-Nonce, or request URI/method
+Location: publish/publisher.py (sign_payload / _send_action, lines ~121–123, ~205–214) and bridge/bridge.php (signature check, lines ~343–346).
+Issue: HMAC-SHA256 is computed only over raw_body, excluding X-Timestamp and X-Nonce. An active attacker or proxy can strip/modify X-Nonce or shift X-Timestamp within the 5-minute window without invalidating the signature (e.g., to probe nonce validation or replay if nonce storage fails/resets). Also, because clinic_id is optional in BridgePublisher (clinic_id: UUID | None = None), callers instantiating BridgePublisher directly omit clinic_id from the signed body altogether.
+Fix: Compute the HMAC over a canonical string binding method, path, timestamp, nonce, and body (e.g., "{method}\n{path}\n{timestamp}\n{nonce}\n".encode("utf-8") + raw_body) on both Python and PHP sides.
+HTML sanitizer allows unsafe href schemes (protocol-relative, whitespace/control-char obfuscated, and ftp:/file:/tel: etc.) and rel omission
+Location: bridge/bridge.php, sanitize_html() (lines ~176–198).
+Issue: sanitize_html() checks str_starts_with($lowerVal, 'javascript:') after trim(), which does not strip ASCII control characters or internal whitespace (java\tscript:), and allows arbitrary schemes (file://, data: variants, custom URI handlers) as well as missing rel="noopener noreferrer" on external links. Additionally, DOMDocument::loadHTML can re-serialize malformed markup in unexpected ways when strip_tags() leaves broken tags.
+Fix: Parse <a href> with parse_url() after stripping control characters, require either a relative path starting with / (not //) or an explicit scheme allowlist (http, https, mailto), and enforce rel="noopener noreferrer" on external links.
+Concurrent race condition on .posts_manifest.json, index.html, and sitemap.xml updates
+Location: bridge/bridge.php, load_manifest() and save_manifest_and_feeds() (lines ~269–316, called in unpublish and publish/update handlers).
+Issue: Unlike validate_and_consume_nonce() which uses flock($fh, LOCK_EX), manifest read-modify-write and index.html/sitemap.xml generation perform unlocked file_get_contents() followed by file_put_contents(). Concurrent publish, update, or unpublish requests will overwrite each other's updates, dropping entries from the manifest, index, and sitemap.
+Fix: Acquire an exclusive flock() on a dedicated lock file (or .posts_manifest.json) across the entire read-modify-write cycle of the manifest, index.html, and sitemap.xml, and write atomically via temp file + rename().
+
+Medium Severity
+Client-side does not validate slugs or canonical_url before sending, and canonical_url is unvalidated on the PHP side
+Location: publish/publisher.py (PublishPayload / publish / update / unpublish / verify) and bridge/bridge.php (lines ~386–390, ~417–423).
+Issue: bridge.php accepts arbitrary canonical_url strings from the payload and injects them into <link rel="canonical"> and JSON-LD without scheme/URL validation (allowing javascript: or off-origin canonical hijacking if the caller passes bad input). On the Python side, invalid slugs only fail after making a network round-trip.
+Fix: Validate canonical_url in bridge.php with filter_var($canonicalUrl, FILTER_VALIDATE_URL) and require http/https scheme (and matching host against get_base_url()). Validate slug format (^[a-z0-9-]{3,80}$) in PublishPayload.__post_init__ and unpublish/verify in publish/publisher.py.
+Publicly accessible .posts_manifest.json and template.html inside webroot
+Location: bridge/bridge.php (load_manifest() / save_manifest_and_feeds(), lines ~271, ~286) and tests/test_publisher_bridge.py (line ~92).
+Issue: .posts_manifest.json is written inside /blog/ (the public web root). On web servers without dotfile deny rules (including PHP's built-in server and many default nginx/cPanel setups), /blog/.posts_manifest.json is publicly downloadable. Similarly, get_template_path() defaults to __DIR__ . '/template.html' inside the public folder.
+Fix: Store .posts_manifest.json outside docroot (e.g., alongside the nonce directory or configurable via CLINIC_BRIDGE_STATE_DIR) and document/enforce placing template.html outside the public web root.
+Unvalidated HTTP_HOST fallback in get_base_url() enables Host header poisoning
+Location: bridge/bridge.php, get_base_url() (lines ~85–94).
+Issue: When CLINIC_BRIDGE_BASE_URL is unset, get_base_url() trusts $_SERVER['HTTP_HOST'] directly without sanitization and writes it into index.html, sitemap.xml, and canonical URLs.
+Fix: Require CLINIC_BRIDGE_BASE_URL to be configured (fail closed with 500 if missing), or strictly validate HTTP_HOST against an allowlisted hostname pattern.
+JSON-LD script injection via </script> breakout in build_json_ld()
+Location: bridge/bridge.php, build_json_ld() (lines ~228–253).
+Issue: json_encode($blogPosting, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) does not escape / (JSON_HEX_TAG is omitted). If title, meta_description, author_name, or an FAQ entry contains </script>, it prematurely closes the <script type="application/ld+json"> tag and enables stored XSS.
+Fix: Pass JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT to json_encode() in build_json_ld().
+Non-atomic writes and swallowed filesystem error return values
+Location: bridge/bridge.php, save_manifest_and_feeds() (lines ~288, ~307, ~313) and delete_directory_recursive() (lines ~330, ~333).
+Issue: file_put_contents() return values for .posts_manifest.json, index.html, and sitemap.xml are unchecked—if disk is full or permissions fail, bridge.php still returns 200 OK. In delete_directory_recursive(), @unlink and @rmdir suppress errors silently while unpublish still reports ok: true.
+Fix: Check file_put_contents(...) === false on all writes and return 500 on failure; log/surface deletion failures instead of suppressing with @.
+_post_raw_signed in tests crashes with JSONDecodeError if PHP emits non-JSON error output
+Location: tests/test_publisher_bridge.py, _post_raw_signed() (lines ~147–151).
+Issue: If bridge.php hits a fatal error or returns an empty/HTML body on HTTPError, json.loads(body) raises an unhandled json.JSONDecodeError rather than asserting the response content/headers. Furthermore, tests do not cover: future timestamps (now + 360), update on a non-existent slug, unpublish idempotency (retrying unpublish on an already-unpublished slug), </script> XSS in title/FAQs, or non-POST methods (GET -> 405).
+Fix: Add test cases covering future-timestamp rejection, </script> escaping in JSON-LD, GET method rejection (405), and retry idempotency for publish, update, and unpublish.
+
+Low Severity
+Test fixture copies template.html into docroot rather than outside_dir
+Location: tests/test_publisher_bridge.py, php_bridge_server() (lines ~92, ~101).
+Issue: template.html is copied into public_html instead of outside_webroot, testing the less secure layout rather than keeping templates outside the docroot.
+Fix: Place template.html in outside_dir in the test fixture and point CLINIC_BRIDGE_TEMPLATE there.
+BridgePublisher does not validate bridge_url scheme or timeout_seconds
+Location: publish/publisher.py, BridgePublisher.__init__() (lines ~133–149).
+Issue: urllib.request.urlopen accepts file:// or custom schemes if bridge_url is malformed or misconfigured in the database, and timeout_seconds <= 0 is not rejected.
+Fix: Validate urllib.parse.urlparse(cleaned_url).scheme in ("http", "https") and require timeout_seconds > 0.
+Unbounded growth / O(N) full-file rewrite of nonces.json
+Location: bridge/bridge.php, validate_and_consume_nonce() (lines ~106–157).
+Issue: Every request reads, JSON-decodes, re-encodes, and rewrites the entire nonces.json file under an exclusive lock, which degrades under burst traffic or long X-Nonce headers.
+Fix: Store each nonce as an empty marker file (<nonce_dir>/<sha256(nonce)>) created atomically with fopen($path, 'x') and sweep expired files probabilistically.

@@ -1,7 +1,7 @@
 # PROJECT_STATE.md
 
-**Current Milestone:** Task 11 (Quality Test Harness) Complete
-**Verification Status:** All checks passing — `pytest` (68 passed, 1 skipped live `@pytest.mark.e2e` test gated by `RUN_LIVE_TESTS=1` + `OPENAI_API_KEY`), `ruff check`, `ruff format --check`, and strict `mypy` (53 source files).
+**Current Milestone:** Task 12 (Publisher Interface & cPanel Bridge) Complete
+**Verification Status:** All checks passing — `pytest` (80 passed, 1 skipped live `@pytest.mark.e2e` test gated by `RUN_LIVE_TESTS=1` + `OPENAI_API_KEY`), `ruff check`, `ruff format --check`, and strict `mypy` (55 source files).
 
 ---
 
@@ -18,6 +18,7 @@
 - **Task 9 — Draft Generator:** Implemented 3-step article drafting (`drafting/schemas.py`, `drafting/prompts.py`, `drafting/generator.py`) with clinic profile + pgvector source retrieval, brief -> outline -> draft JSON generation via `llm.call("article_drafting", ...)`, strict claim-to-source-chunk validation, `Post` creation/transition (`DRAFTING` -> `DRAFTED`), and `PostVersion` (`initial_draft`) snapshotting.
 - **Task 10 — Claim Verifier & Quality Gate:** Implemented cross-family claim extraction & verification (`verify/schemas.py`, `verify/prompts.py`, `verify/rules.py`, `verify/verifier.py`) with XML prompt-injection fencing, deterministic rule checks (dosage, banned phrases, clinic avoid list, required disclaimer, raw URL & citation allowlist, ungrounded statistics, Flesch readability, word bounds, clinic details, duplicate similarity threshold), single-pass section regeneration, and `PostStatus.CHECKING` -> `APPROVED` / `HELD_FOR_REVIEW` + `PostVersion` persistence (`config/models.yaml` `quality_gate:`).
 - **Task 11 — Quality Test Harness:** Implemented `eval run --n 10` (`eval/cli.py`, `eval/runner.py`, `eval/__main__.py`) seeding sample physiotherapy and dental clinics with approved sources, running `generate_article_draft` + `verify_and_gate_article`, generating a no-source single-prompt baseline, rendering side-by-side HTML previews with verification scorecards, and writing a blind `review_scores.csv` + `blind_key.json` + `summary.json`.
+- **Task 12 — Publisher Interface & cPanel Bridge:** Implemented `Publisher` protocol and HMAC-SHA256 `BridgePublisher` (`publish/publisher.py`, `publish/__init__.py`) plus standalone PHP 8.6-compatible bridge (`bridge/bridge.php`, `bridge/template.html`) with canonical request signing (`METHOD\nPATH\nTIMESTAMP\nNONCE\n` + body), 5-minute timestamp drift, nonce replay protection, `CLINIC_BRIDGE_CLINIC_ID` tenant check, out-of-docroot secret/state files, slug validation, allowlist HTML sanitization (`rel="noopener noreferrer"`), JSON-LD (`BlogPosting` + `FAQPage`), `/blog/index.html`, `/blog/sitemap.xml`, and `publish`/`update`/`unpublish`/`verify` actions.
 
 ---
 
@@ -40,6 +41,9 @@
 │       ├── models.py
 │       ├── repositories.py
 │       └── session.py
+├── bridge/
+│   ├── bridge.php
+│   └── template.html
 ├── config/
 │   └── models.yaml
 ├── drafting/
@@ -61,6 +65,9 @@
 │   ├── dataforseo.py
 │   ├── duplicates.py
 │   └── keyword_plan.py
+├── publish/
+│   ├── __init__.py
+│   └── publisher.py
 ├── scripts/
 │   └── migrate.ps1
 ├── sources/
@@ -78,9 +85,10 @@
 │   ├── test_eval.py            # 3 tests (Task 11)
 │   ├── test_keyword_plan.py    # 5 tests (Task 7)
 │   ├── test_llm.py             # 4 tests (Task 4)
+│   ├── test_publisher_bridge.py # 12 tests (Task 12)
 │   ├── test_sources.py         # 13 tests (Task 6)
 │   ├── test_verify.py          # 7 tests (Task 10)
-│   └── ...                     # 14 tests (Tasks 1–3; 69 tests total)
+│   └── ...                     # 14 tests (Tasks 1–3; 81 tests total)
 ├── verify/
 │   ├── __init__.py
 │   ├── prompts.py
@@ -141,6 +149,11 @@
 - `planning/keyword_plan.py`: `TopicCandidate`, `TopicPlanLLMOutput`, `PlannedTopic`, `KeywordPlanResult`, `format_plan_item_reasoning`, `generate_keyword_plan` (supports `embedder` for semantic duplicate filtering)
 - `planning/__init__.py`: re-exports all public symbols from `planning.dataforseo`, `planning.duplicates`, and `planning.keyword_plan`.
 
+### `publish/` & `bridge/`
+- `publish/publisher.py`: `Publisher`, `BridgePublisher`, `PublishPayload`, `PublishResult`, `UnpublishResult`, `VerifyResult`, `FaqEntry`, `BridgeRequestError`, `BridgeAuthError`, `BridgeHttpError`, `sign_payload`, `build_bridge_publisher_for_clinic`
+- `publish/__init__.py`: re-exports `Publisher`, `BridgePublisher`, payload/result/error types, and `build_bridge_publisher_for_clinic`.
+- `bridge/bridge.php` & `bridge/template.html`: standalone PHP 8.6-compatible cPanel endpoint (`publish`, `update`, `unpublish`, `verify`) with HMAC verification, nonce replay protection, HTML sanitization, JSON-LD, `/blog/index.html`, and `/blog/sitemap.xml`.
+
 ---
 
 ## Environment Variables
@@ -164,11 +177,11 @@
 
 - **Calibrated pgvector Duplicate Threshold (`0.60`):** Measured cosine similarity under `FakeEmbeddingProvider` on realistic clinic near-duplicates (`0.6647`–`0.7153`) vs. distinct topics (`0.0772`–`0.0927`) and configured `duplicate_detection.similarity_threshold: 0.60` in `config/models.yaml`.
 - **Two-Stage Duplicate Enforcement:** Semantic duplicate checks run during `generate_keyword_plan` (skipping near-duplicates) and via `assert_not_duplicate_before_drafting` (raising `DuplicateTopicError`) before article drafting, always scoped by `clinic_id`.
-- **Strict Quality Gates:** All changes pass `pytest` (68 passed, 1 skipped live `@pytest.mark.e2e` test), `ruff check`, `ruff format --check`, and strict `mypy`.
+- **Strict Quality Gates:** All changes pass `pytest` (80 passed, 1 skipped live `@pytest.mark.e2e` test), `ruff check`, `ruff format --check`, and strict `mypy`.
 
 ---
 
 ## Known Issues & Unfinished Work
 
 - **Known Issue:** `scripts/migrate.ps1` sets `$ErrorActionPreference = "Stop"`, causing PowerShell to throw a `NativeCommandError` when Alembic writes `INFO` logs to `stderr`. Workaround: run `uv run alembic upgrade head` directly.
-- **Unfinished:** WhatsApp preview/HOLD (`whatsapp/`), PHP bridge & publishing (`publish/`, `bridge/`), FastAPI endpoints beyond `/health`, and end-to-end integration tests.
+- **Unfinished:** Publish worker (`T13`), WhatsApp preview/HOLD (`T14`), Scheduler (`T15`), Admin pages (`T16`), and Hardening-lite (`T17`).
