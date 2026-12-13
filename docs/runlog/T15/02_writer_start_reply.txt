@@ -1,0 +1,24 @@
+Task Restatement
+1. Build a monthly scheduler job per clinic that generates a monthly content plan and assigns publishing slots from the clinic's preferred days, time, and timezone (defaulting to Asia/Kolkata).
+2. For each assigned slot, schedule the pipeline stages: drafting a few days ahead, running the quality gate, sending a preview 24 hours before publish (only if the gate passes), and publishing at the slot time.
+3. If the quality gate fails, transition/keep the post in HELD_FOR_REVIEW and trigger an admin alert rather than queueing the preview or publish.
+4. Keep all job scheduling idempotent and tenant-scoped by clinic_id, using the existing Postgres-backed job queue and JobRunner.
+5. Verify with a simulated-clock test that executes a full month's clinic schedule end-to-end in seconds.
+
+Files to Create or Change
+- scheduling/__init__.py (create) — public exports for scheduler job types, slot calculator, and worker registration.
+- scheduling/slots.py (create) — timezone-aware monthly slot calculation from PostingSchedule (default Asia/Kolkata).
+- scheduling/worker.py (create) — monthly plan job, draft job, quality-gate job (with admin alert on failure and conditional 24h preview + publish enqueue on pass), and register_scheduler_workers.
+- workers/runner.py (change, only if needed) — add an optional injectable now_fn clock if JobRunner does not already support a simulated clock.
+- tests/test_scheduler.py (create) — simulated-clock full-month end-to-end tests, timezone/slot calculation tests, gate-failure hold/alert tests, and idempotency/tenant-isolation tests.
+
+Questions
+1. Task 14 (WhatsApp preview/HOLD) is unfinished: What job type name and payload contract should the scheduler use for the 24-hour preview job and the admin failure alert (e.g., send_post_preview and send_admin_alert, plus/or a Notification row)?
+2. Existing interfaces: Please paste app/clinic_profile.py (PostingSchedule fields), workers/runner.py (to see if JobRunner already accepts a custom clock), and publish/worker.py (enqueue_publish_post signature) so I match exact types and signatures without guessing.
+3. Lead time & chaining: Is 72 hours (3 days) before the publish slot an acceptable default for the draft job? And should the pipeline chain jobs dynamically (monthly plan → draft → quality gate → if passed, enqueue preview at publish_at - 24h and publish at publish_at), or pre-enqueue all four at plan time?
+4. Monthly re-enqueueing & paused clinics: Should the monthly job automatically enqueue the next month's planning job, and should it skip planning if the clinic is paused?
+
+Assumptions
+- PostingSchedule provides preferred weekdays, a local HH:MM time, and an optional IANA timezone (defaulting to Asia/Kolkata), and ContentPlan / PlanItem / Post already support storing scheduled publish timestamps.
+- verify_and_gate_article already handles setting PostStatus.HELD_FOR_REVIEW on failure and PostStatus.APPROVED on pass; the scheduler's quality-gate job will inspect the returned report to either alert the admin or transition/schedule preview and publish.
+- In the simulated-clock test, external dependencies (DataForSEO, LLM, embeddings, publisher, and T14 preview/alert handlers) will use the existing Fake* providers / lightweight test handlers while running against real Postgres and the real JobRunner.

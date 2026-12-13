@@ -1,0 +1,33 @@
+`mypy` and `pytest` failed because of schema/model attribute mismatches. Here are the exact contracts from the codebase and the error output:
+
+Exact Contracts:
+- `Clinic` (`app/db/models.py`): `posting_days` and `posting_time` live inside `clinic.profile` JSONB (`clinic.profile.get("posting_days")` / `clinic.profile.get("posting_time")`), NOT as top-level columns on `Clinic`. Required `Clinic` columns: `name`, `website`, `niche`, `timezone`, `paused`, `whatsapp_number`, `whatsapp_consent`, `bridge_url`, `bridge_secret_encrypted`, `profile`.
+- `Job` & `JobExecutionResult`: `Job.type` (not `job_type`), `JobStatus.QUEUED` (not `PENDING`), `JobExecutionResult.status` (`JobStatus.COMPLETED`) and `last_error` (not `succeeded` / `error`).
+- `Notification`: `Notification.type` (not `notification_type`).
+- `Post` & `PostRepository`: `PostRepository(session).transition_status(clinic_id, post_id, new_status)` (not `update_status`), `Post.status` is `str` (`PostStatus.PUBLISHED.value`).
+- `PlanItemRepository.create(clinic_id, *, content_plan_id=..., topic=..., primary_keyword=..., planned_slot=...)` (not `plan_id`).
+- `QualityScorecard` (`verify/schemas.py`): `support_rate`, `total_claims`, `supported_claims`, `partially_supported_claims`, `unsupported_claims`, `contradicted_claims`, `flags`, `reject_reasons`, `readability_score`, `word_count`, `similarity_to_existing_posts`, `clinic_details_present`. (Use `report.scorecard.flags` and `report.scorecard.reject_reasons`, not `rule_failures`).
+- `VerificationReport` (`verify/verifier.py`): `VerificationReport(decision=..., scorecard=..., claims=[...])` (no `post_id` arg).
+- `ArticleDraft` (`drafting/schemas.py`): `title`, `meta_description`, `slug`, `h1`, `summary`, `sections=[DraftSection(h2=..., body_markdown=..., claims=[])]`, `cta=CallToAction(text=..., action_url=...)` (no `intro`, `disclaimer`, `heading`, `body`, `headline`).
+- `PlanGenerator` protocol: in `tests/test_scheduler.py`, `def fake_plan_generator(...) -> Sequence[PlanItem]` (and `Session` parameter names matching `PlanGenerator`/`DraftGenerator`/`PostVerifier`).
+- Use `UTC` from `datetime` (`from datetime import UTC, datetime, timedelta`) instead of `timezone.utc` (`ruff` `UP017`).
+
+Error Output:
+```
+TypeError: 'posting_days' is an invalid keyword argument for Clinic
+scheduling\worker.py:82: error: "Job" has no attribute "job_type"
+scheduling\worker.py:344: error: "PostRepository" has no attribute "update_status"
+scheduling\worker.py:371: error: "QualityScorecard" has no attribute "rule_failures"
+tests\test_scheduler.py:99: error: Unexpected keyword argument "intro" / "disclaimer" for "ArticleDraft"
+tests\test_scheduler.py:105: error: Unexpected keyword argument "heading" / "body" for "DraftSection"
+tests\test_scheduler.py:113: error: Unexpected keyword argument "headline" / "body" for "CallToAction"
+tests\test_scheduler.py:122: error: Unexpected keyword argument "rule_failures" / "flesch_reading_ease" / "duplicate_similarity" for "QualityScorecard"
+tests\test_scheduler.py:144: error: "type[JobStatus]" has no attribute "PENDING"
+tests\test_scheduler.py:268: error: Unexpected keyword argument "plan_id" for "create" of "PlanItemRepository"
+tests\test_scheduler.py:301: error: Unexpected keyword argument "post_id" for "VerificationReport"
+tests\test_scheduler.py:358: error: "JobExecutionResult" has no attribute "succeeded" / "error"
+tests\test_scheduler.py:379: error: "type[Notification]" has no attribute "notification_type"
+tests\test_scheduler.py:390: error: "type[Job]" has no attribute "job_type"
+```
+
+Please return the fixed full files (`scheduling/worker.py` and `tests/test_scheduler.py`) following the output format exactly.

@@ -1,0 +1,1 @@
+Saved from Writer Gemini chat (T15). See tests/test_scheduler.py, scheduling/__init__.py, scheduling/slots.py, scheduling/worker.py.

@@ -1,7 +1,7 @@
 # PROJECT_STATE.md
 
-**Current Milestone:** Task 13 (Publish Worker & Verification) Complete
-**Verification Status:** All checks passing — `pytest` (90 passed, 1 skipped live `@pytest.mark.e2e` test gated by `RUN_LIVE_TESTS=1` + `OPENAI_API_KEY`), `ruff check`, `ruff format --check`, and strict `mypy` (57 source files).
+**Current Milestone:** Task 15 (Scheduler) Complete *(Task 14 WhatsApp deferred until after core Admin UI)*
+**Verification Status:** All checks passing — `pytest` (98 passed, 1 skipped live `@pytest.mark.e2e` test gated by `RUN_LIVE_TESTS=1` + `OPENAI_API_KEY`), `ruff check`, `ruff format --check`, and strict `mypy` (61 source files).
 
 ---
 
@@ -20,6 +20,7 @@
 - **Task 11 — Quality Test Harness:** Implemented `eval run --n 10` (`eval/cli.py`, `eval/runner.py`, `eval/__main__.py`) seeding sample physiotherapy and dental clinics with approved sources, running `generate_article_draft` + `verify_and_gate_article`, generating a no-source single-prompt baseline, rendering side-by-side HTML previews with verification scorecards, and writing a blind `review_scores.csv` + `blind_key.json` + `summary.json`.
 - **Task 12 — Publisher Interface & cPanel Bridge:** Implemented `Publisher` protocol and HMAC-SHA256 `BridgePublisher` (`publish/publisher.py`, `publish/__init__.py`) plus standalone PHP 8.6-compatible bridge (`bridge/bridge.php`, `bridge/template.html`) with canonical request signing (`METHOD\nPATH\nTIMESTAMP\nNONCE\n` + body), 5-minute timestamp drift, nonce replay protection, `CLINIC_BRIDGE_CLINIC_ID` tenant check, out-of-docroot secret/state files, slug validation, allowlist HTML sanitization (`rel="noopener noreferrer"`), JSON-LD (`BlogPosting` + `FAQPage`), `/blog/index.html`, `/blog/sitemap.xml`, and `publish`/`update`/`unpublish`/`verify` actions.
 - **Task 13 — Publish Worker & Verification:** Implemented scheduled publish job (`publish/worker.py`, `publish/__init__.py`) with row-locked eligibility checks (`SCHEDULED`/`PREVIEW_SENT`, not held, clinic not paused), SSRF-safe & size-bounded live-page verification (`verify_live_page` following up to 5 validated redirects, HTTP 200, `<head><title>` + `<link rel="canonical">` check), `PUBLISHED` transition + confirmation queueing, and 3-attempt custom retry schedule (`5m`, `30m`, `2h`) culminating in `FAILED` + failure alert.
+- **Task 15 — Scheduler:** Implemented timezone-aware monthly slot calculation (`scheduling/slots.py`, defaulting to `Asia/Kolkata`) and chained pipeline workers (`scheduling/worker.py`, `scheduling/__init__.py`): `plan_month` -> `draft_post` (72h lead time) -> `verify_post` -> `SCHEDULED` + `send_post_preview` (24h lead time) + `publish_post` (or `HELD_FOR_REVIEW` + `send_admin_alert` on gate failure), plus automatic next-month `plan_month` enqueueing and paused-clinic skipping, verified by a simulated-clock full-month test (`tests/test_scheduler.py`).
 
 ---
 
@@ -70,6 +71,10 @@
 │   ├── __init__.py
 │   ├── publisher.py
 │   └── worker.py
+├── scheduling/
+│   ├── __init__.py
+│   ├── slots.py
+│   └── worker.py
 ├── scripts/
 │   └── migrate.ps1
 ├── sources/
@@ -89,9 +94,10 @@
 │   ├── test_llm.py             # 4 tests (Task 4)
 │   ├── test_publish_worker.py  # 10 tests (Task 13)
 │   ├── test_publisher_bridge.py # 12 tests (Task 12)
+│   ├── test_scheduler.py       # 8 tests (Task 15)
 │   ├── test_sources.py         # 13 tests (Task 6)
 │   ├── test_verify.py          # 7 tests (Task 10)
-│   └── ...                     # 14 tests (Tasks 1–3; 91 tests total)
+│   └── ...                     # 14 tests (Tasks 1–3; 99 tests total)
 ├── verify/
 │   ├── __init__.py
 │   ├── prompts.py
@@ -156,6 +162,11 @@
 - `publish/publisher.py`: `Publisher`, `BridgePublisher`, `PublishPayload`, `PublishResult`, `UnpublishResult`, `VerifyResult`, `FaqEntry`, `BridgeRequestError`, `BridgeAuthError`, `BridgeHttpError`, `sign_payload`, `build_bridge_publisher_for_clinic`
 - `publish/worker.py`: `PUBLISH_POST_JOB_TYPE`, `SEND_PUBLISH_CONFIRMATION_JOB_TYPE`, `SEND_PUBLISH_FAILURE_ALERT_JOB_TYPE`, `PUBLISH_RETRY_DELAYS_SECONDS`, `MAX_PUBLISH_RETRIES`, `LivePageVerificationError`, `LivePageVerificationResult`, `verify_live_page`, `enqueue_publish_post`, `make_publish_post_handler`, `register_publish_worker`
 - `publish/__init__.py`: re-exports `publish.publisher` and `publish.worker` public symbols.
+
+### `scheduling/`
+- `scheduling/slots.py`: `DEFAULT_TIMEZONE = "Asia/Kolkata"`, `DEFAULT_DRAFT_LEAD_TIME`, `DEFAULT_PREVIEW_LEAD_TIME`, `resolve_timezone`, `parse_posting_time`, `parse_posting_days`, `parse_year_month`, `format_year_month`, `next_month_ym`, `compute_monthly_slots`, `compute_stage_times`, `compute_next_month_plan_run_at`
+- `scheduling/worker.py`: `PLAN_MONTH_JOB_TYPE`, `DRAFT_POST_JOB_TYPE`, `VERIFY_POST_JOB_TYPE`, `SEND_POST_PREVIEW_JOB_TYPE`, `SEND_ADMIN_ALERT_JOB_TYPE`, `enqueue_plan_month`, `enqueue_draft_post`, `enqueue_verify_post`, `enqueue_post_preview`, `enqueue_admin_alert`, `make_plan_month_handler`, `make_draft_post_handler`, `make_verify_post_handler`, `register_scheduler_workers`
+- `scheduling/__init__.py`: re-exports `scheduling.slots` and `scheduling.worker` public symbols.
 - `bridge/bridge.php` & `bridge/template.html`: standalone PHP 8.6-compatible cPanel endpoint (`publish`, `update`, `unpublish`, `verify`) with HMAC verification, nonce replay protection, HTML sanitization, JSON-LD, `/blog/index.html`, and `/blog/sitemap.xml`.
 
 ---
@@ -181,11 +192,11 @@
 
 - **Calibrated pgvector Duplicate Threshold (`0.60`):** Measured cosine similarity under `FakeEmbeddingProvider` on realistic clinic near-duplicates (`0.6647`–`0.7153`) vs. distinct topics (`0.0772`–`0.0927`) and configured `duplicate_detection.similarity_threshold: 0.60` in `config/models.yaml`.
 - **Two-Stage Duplicate Enforcement:** Semantic duplicate checks run during `generate_keyword_plan` (skipping near-duplicates) and via `assert_not_duplicate_before_drafting` (raising `DuplicateTopicError`) before article drafting, always scoped by `clinic_id`.
-- **Strict Quality Gates:** All changes pass `pytest` (90 passed, 1 skipped live `@pytest.mark.e2e` test), `ruff check`, `ruff format --check`, and strict `mypy`.
+- **Strict Quality Gates:** All changes pass `pytest` (98 passed, 1 skipped live `@pytest.mark.e2e` test), `ruff check`, `ruff format --check`, and strict `mypy`.
 
 ---
 
 ## Known Issues & Unfinished Work
 
 - **Known Issue:** `scripts/migrate.ps1` sets `$ErrorActionPreference = "Stop"`, causing PowerShell to throw a `NativeCommandError` when Alembic writes `INFO` logs to `stderr`. Workaround: run `uv run alembic upgrade head` directly.
-- **Unfinished:** WhatsApp preview/HOLD (`T14`), Scheduler (`T15`), Admin pages (`T16`), and Hardening-lite (`T17`).
+- **Unfinished:** Admin pages (`T16`), WhatsApp preview/HOLD (`T14`), and Hardening-lite (`T17`).

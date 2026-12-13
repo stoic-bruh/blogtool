@@ -1,0 +1,28 @@
+Here are the exact answers to your questions:
+
+1. **24h preview & admin alert contracts (since T14 is deferred):**
+   - Use job types `send_post_preview` (payload `{"post_id": str(post_id), "publish_at": publish_at.isoformat()}`) and `send_admin_alert` (payload `{"post_id": str(post_id), "reason": str(...), "flags": [...]}`).
+   - Also create a `Notification` row via `NotificationRepository(session).create(clinic_id, post_id=post_id, notification_type="post_preview" | "quality_gate_alert", status="queued")`.
+
+2. **Existing interfaces & signatures:**
+   - `PostingSchedule` (`app/clinic_profile.py`): `posting_frequency: str`, `posting_days: list[str]`, `posting_time: str` (`HH:MM` 24h). `ClinicProfile` / `Clinic` has `timezone: str` (note: `Clinic.timezone` may be `"UTC"` or blank; default to `"Asia/Kolkata"` when `timezone` is missing/blank or in the slot helper default).
+   - `JobRunner` (`workers/runner.py`) ALREADY accepts `clock: Callable[[], datetime] = _utc_now` and `sleep: Callable[[float], None] = time.sleep` — do NOT modify `workers/runner.py`.
+   - `enqueue_publish_post` (`publish/worker.py`):
+     `enqueue_publish_post(job_repo: JobRepository, *, clinic_id: uuid.UUID, post_id: uuid.UUID, run_at: datetime, retry_count: int = 0, version: int = 1) -> Job`
+   - `ALLOWED_POST_TRANSITIONS` (`app/db/repositories.py`):
+     `APPROVED -> {SCHEDULED, PREVIEW_SENT, FAILED}`, `SCHEDULED -> {PREVIEW_SENT, ON_HOLD, FAILED}`, `PREVIEW_SENT -> {ON_HOLD, PUBLISHING, FAILED}`.
+     So when the quality gate returns `APPROVED`, transition `APPROVED -> SCHEDULED`, and enqueue `send_post_preview` at `publish_at - 24h` and `enqueue_publish_post` at `publish_at`.
+   - `verify_and_gate_article` (`verify/verifier.py`):
+     `verify_and_gate_article(*, clinic_id, post_id, draft, source_chunks, session, policy=None, config_path=None, draft_provider=None, fact_provider=None, similarity_score=0.0, version=1, call_fn=llm_call) -> VerificationReport` (returns `.decision: FactCheckDecision` and `.scorecard: QualityScorecard`). Note: `DraftResult` from `generate_article_draft` has `.post_id`, `.status`, `.draft` (`ArticleDraft`).
+
+3. **Lead time & chaining:**
+   - Yes, 72 hours (3 days) before `planned_slot` (clamped to `now` if `planned_slot - 72h < now`) is a good default for the draft job.
+   - Chain dynamically: monthly plan job generates the `ContentPlan` + `PlanItem`s with `planned_slot`, and enqueues `draft_post` jobs at `planned_slot - 72h` → `draft_post` calls `generate_article_draft` and enqueues `verify_post` at `now` (or `planned_slot - 48h` / immediately after draft) → `verify_post` calls `verify_and_gate_article`:
+     - If `PASSED` or `REGENERATED_PASSED`: transitions `APPROVED -> SCHEDULED`, enqueues `send_post_preview` at `planned_slot - 24h` and `enqueue_publish_post` at `planned_slot`.
+     - If `HELD_FOR_REVIEW`: keeps `HELD_FOR_REVIEW`, creates `Notification` + enqueues `send_admin_alert`, and does NOT enqueue preview or publish.
+
+4. **Monthly re-enqueueing & paused clinics:**
+   - If `clinic.paused` is `True`, skip planning (and skip drafting/gating) cleanly.
+   - When the monthly plan job runs for `YYYY-MM`, also idempotently enqueue the next month's `plan_month` job for the 1st of the next month (or configurable day) in the clinic's timezone.
+
+Approved. Now write the tests and the code, following the output format exactly. Every file complete, path on its own line above each code block, then the commands to run.

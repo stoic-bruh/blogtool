@@ -1,0 +1,1 @@
+Saved from Writer Gemini chat fix round (T15). See scheduling/slots.py, scheduling/worker.py, tests/test_scheduler.py.

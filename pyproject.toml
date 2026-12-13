@@ -57,6 +57,7 @@ files = [
     "verify",
     "eval",
     "publish",
+    "scheduling",
     "whatsapp",
     "tests",
 ]

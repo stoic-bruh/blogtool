@@ -1,0 +1,42 @@
+### Task Restatement
+1. Build a Meta WhatsApp Cloud API client that sends config-driven template messages (preview with HOLD quick-reply button, publish confirmation, and clinic/admin failure alerts) only when clinic consent is recorded.
+2. Add a FastAPI webhook endpoint that handles Meta's `GET` verification handshake, checks `X-Hub-Signature-256` on `POST` requests, and rejects forged payloads.
+3. Parse incoming HOLD button replies carrying the `post_id`, transition the post to its held state to stop publishing, and send a confirmation reply.
+4. Serve a signed, expiring, no-login HTML preview page at `/preview/<token>` for the preview message link.
+5. Wire worker job handlers for preview, confirmation, and failure alert delivery, verified with unit/integration tests and a live Meta test-number path.
+
+### Files to Create or Change
+
+**Create:**
+
+- `config/whatsapp.yaml` — template names, language code, and Graph API version config (or add a `whatsapp:` section to `config/models.yaml` if preferred).
+- `whatsapp/__init__.py` — public re-exports.
+- `whatsapp/client.py` — `WhatsAppClient` protocol, `HttpWhatsAppClient` (Meta Cloud API), `FakeWhatsAppClient`, and template message builders.
+- `whatsapp/preview.py` — HMAC-signed, expiring `/preview/<token>` token generation/verification and HTML rendering.
+- `whatsapp/webhook.py` — FastAPI router for `GET`/`POST` WhatsApp webhook (`X-Hub-Signature-256` verification, HOLD payload parsing, post hold transition, confirmation reply) and `GET /preview/{token}`.
+- `whatsapp/worker.py` — job handlers for sending preview, publish confirmation, and failure alert messages (checking clinic consent and logging to `notifications`).
+- `templates/preview.html` — Jinja2 template for the `/preview/<token>` page.
+- `tests/test_whatsapp.py` — tests covering client payloads, consent enforcement, webhook verification/signature rejection, HOLD stopping publish, `/preview/<token>` expiry/tampering, and a gated live test for Meta's test number.
+
+**Change:**
+
+- `app/main.py` — mount the WhatsApp webhook and `/preview/{token}` router(s) in `create_app()`.
+
+### Questions (Please Confirm Before I Write Code)
+1. **Existing DB & worker contracts:** Could you paste the relevant parts of `app/db/models.py` (`PostStatus`, `Post`, `Clinic`, `Notification`), `app/db/repositories.py` (`PostRepository`, `NotificationRepository`), and `publish/worker.py` (the exact payload queued for `SEND_PUBLISH_CONFIRMATION_JOB_TYPE` and `SEND_PUBLISH_FAILURE_ALERT_JOB_TYPE` and how it checks "not held")?
+2. **Meta WhatsApp Cloud API specifics:**
+   - Which Graph API version should we target (e.g., `v21.0` or `v22.0`)?
+   - Can you confirm the expected incoming webhook shape for your HOLD quick-reply template button (`messages[0].type == "button"` with `button.payload`) and the template parameter layout (body params + quick-reply button `payload` param)?
+   - Should the post-HOLD confirmation reply be a free-form text message (valid inside the 24h window opened by the user's button tap) or a template message?
+3. **Config & dependencies:**
+   - Should WhatsApp template names live in a new `config/whatsapp.yaml` or inside `config/models.yaml`?
+   - Is `jinja2` already installed in `pyproject.toml` / `.venv`, or should I ask before adding it (or render with stdlib HTML escaping)?
+4. **Env vars & preview expiry:**
+   - Are these env var names acceptable: `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_APP_SECRET`, `WHATSAPP_VERIFY_TOKEN`, `ADMIN_WHATSAPP_PHONE`, `PREVIEW_SIGNING_SECRET`, `APP_BASE_URL`?
+   - What expiration window do you want for `/preview/<token>` (e.g., 48 hours)?
+
+### Assumptions
+- **Tenant isolation:** The HOLD button payload will carry both `clinic_id` and `post_id` (or `post_id` resolved against the sender's clinic phone number) so every DB query on tenant data remains scoped by `clinic_id`.
+- **Consent rule:** Clinic-bound messages (preview, confirmation, clinic failure alert) are only sent when the clinic's WhatsApp consent is recorded; the admin failure alert is sent to `ADMIN_WHATSAPP_PHONE` regardless of clinic consent.
+- **Webhook idempotency:** Re-deliveries of the same HOLD webhook for an already-held post will be handled idempotently (HTTP 200, no duplicate error).
+- **Live test gating:** Automated tests will use `FakeWhatsAppClient` and FastAPI `TestClient` by default, with a `@pytest.mark.e2e` live test gated by `RUN_LIVE_TESTS=1` and the Meta test-number env vars.
