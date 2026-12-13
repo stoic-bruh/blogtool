@@ -1,0 +1,33 @@
+### Task Restatement
+1. Implement a publish worker job that runs at a post's scheduled time.
+2. Guard execution so it only proceeds if the post is scheduled, not on hold, and the clinic is not paused.
+3. Publish via the `Publisher` interface, then verify the live page by following redirects, asserting HTTP 200, and matching the HTML `<title>` and canonical URL.
+4. On success, persist the public URL, transition the post to `PUBLISHED`, log the publish event, and enqueue the confirmation notification/job.
+5. On failure, retry 3 times with backoff delays of 5 minutes, 30 minutes, and 2 hours, then mark the post `FAILED` and send/queue an alert.
+
+### Files to Create or Change
+- **Create:** `publish/worker.py` — Publish job handler, live-page HTTP verifier (redirect following, 200 check, `<title>` + `<link rel="canonical">` parsing), retry/alert handling, and job registration helper.
+- **Create:** `tests/test_publish_worker.py` — Tests covering happy path, HTTP redirects during live verification, held/paused guards (held post never publishes), and 3-attempt retry backoff (5m, 30m, 2h) culminating in `FAILED` + alert.
+- **Modify:** `publish/__init__.py` — Re-export the new publish worker symbols.
+- **Modify (if needed):** `workers/runner.py` — Only if the existing `JobRunner` does not yet support per-job-type retry schedules (5m, 30m, 2h) or terminal-failure callbacks.
+
+### Questions
+Before writing code, please share the relevant excerpts (or confirm the exact signatures/values) of:
+
+1. **`app/db/models.py` & `app/db/repositories.py`:**
+   - Exact `PostStatus` enum values (e.g., `SCHEDULED`, `PUBLISHING`, `PUBLISHED`, `FAILED`, `HELD_FOR_REVIEW` / `ON_HOLD`?) and valid status transitions.
+   - Exact column names on `Post` (e.g., `public_url`, `published_at`, `scheduled_for`, `slug`, `title`, `content_html` / `draft_json`), `Clinic` (e.g., `is_paused` or `status`), `PublishLog`, and `Notification`.
+2. **`workers/runner.py` & `workers/registry.py`:**
+   - How job handlers are registered and invoked (signature, session injection, payload format).
+   - How retries and backoff are currently handled (`calculate_backoff_seconds`, `max_attempts`), and whether a handler can specify custom backoff intervals (5m, 30m, 2h) or if the worker should schedule/re-enqueue retries itself.
+3. **`publish/publisher.py`:**
+   - Exact fields of `PublishPayload` and `PublishResult`, and how `build_bridge_publisher_for_clinic` is called.
+4. **Confirmation & Alerting:**
+   - For "queues the confirmation" and "sends an alert" (since WhatsApp is Task 14), should both enqueue jobs in the Postgres `jobs` table (e.g., `send_publish_confirmation` and `send_publish_failure_alert`) and/or write rows to `notifications`?
+
+### Assumptions
+- `httpx` (already in dev dependencies; or `urllib`/existing HTTP client if `httpx` is dev-only—please confirm if `httpx` is in runtime deps or if we should use stdlib `urllib.request`) will be used for live-page verification with `follow_redirects=True` and a sensible timeout.
+- Live-page verification checks that the final HTTP status is `200`, the parsed HTML `<title>` contains/matches the post's expected title, and `<link rel="canonical" href="...">` matches the normalized public URL.
+- If the post is held (`HELD_FOR_REVIEW` / on hold) or the clinic is paused at execution time, the job exits cleanly without calling `Publisher.publish(...)`, without changing the post status, and without retrying.
+- Every database query inside the worker is scoped by `clinic_id`.
+- Tests will run against a local HTTP test server (no mocking of the verifier or worker logic) and a fake `Publisher` implementation.

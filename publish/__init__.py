@@ -1,5 +1,3 @@
-"""Publishing interfaces and HMAC-signed clinic bridge client."""
-
 from publish.publisher import (
     BridgeAuthError,
     BridgeHttpError,
@@ -13,17 +11,45 @@ from publish.publisher import (
     VerifyResult,
     build_bridge_publisher_for_clinic,
 )
+from publish.worker import (
+    MAX_PUBLISH_RETRIES,
+    PUBLISH_CONFIRMATION_NOTIFICATION,
+    PUBLISH_FAILURE_ALERT_NOTIFICATION,
+    PUBLISH_POST_JOB_TYPE,
+    PUBLISH_RETRY_DELAYS_SECONDS,
+    SEND_PUBLISH_CONFIRMATION_JOB_TYPE,
+    SEND_PUBLISH_FAILURE_ALERT_JOB_TYPE,
+    LivePageVerificationError,
+    LivePageVerificationResult,
+    enqueue_publish_post,
+    make_publish_post_handler,
+    register_publish_worker,
+    verify_live_page,
+)
 
 __all__ = [
+    "MAX_PUBLISH_RETRIES",
+    "PUBLISH_CONFIRMATION_NOTIFICATION",
+    "PUBLISH_FAILURE_ALERT_NOTIFICATION",
+    "PUBLISH_POST_JOB_TYPE",
+    "PUBLISH_RETRY_DELAYS_SECONDS",
+    "SEND_PUBLISH_CONFIRMATION_JOB_TYPE",
+    "SEND_PUBLISH_FAILURE_ALERT_JOB_TYPE",
     "BridgeAuthError",
     "BridgeHttpError",
     "BridgePublisher",
     "BridgeRequestError",
     "FaqEntry",
+    "LivePageVerificationError",
+    "LivePageVerificationResult",
     "PublishPayload",
     "PublishResult",
     "Publisher",
     "UnpublishResult",
     "VerifyResult",
     "build_bridge_publisher_for_clinic",
+    "enqueue_publish_post",
+    "make_publish_post_handler",
+    "register_publish_worker",
+    "verify_live_page",
 ]

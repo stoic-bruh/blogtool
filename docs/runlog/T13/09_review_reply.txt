@@ -1,0 +1,33 @@
+High
+publish/worker.py — verify_live_page (SSRF and unsafe redirect following)
+urllib.request.urlopen(request, timeout=timeout_seconds) accepts any scheme supported by urllib (e.g., file://, ftp://) and follows redirects without validating the initial URL or any redirect target. A compromised or misconfigured clinic bridge returning a malicious publish_result.url (or a 302 redirect to 169.254.169.254, 127.0.0.1, or RFC1918 addresses) can trigger SSRF or local file reads.
+Fix: Validate the initial URL and every redirect hop (via a custom urllib.request.HTTPRedirectHandler or follow_redirects=False in a bounded loop, max ~5 hops): allow only http/https, resolve DNS and reject loopback, link-local, private, multicast, and reserved IP ranges (ipaddress), and restrict hosts to the clinic's configured website origin where appropriate.
+publish/worker.py — verify_live_page (unbounded response read / DoS)
+response.read().decode(charset, errors="replace") reads the entire HTTP response into memory with no size limit. A malicious or broken server can stream an arbitrarily large response and exhaust worker memory.
+Fix: Cap reads to a fixed byte limit (e.g., response.read(MAX_VERIFY_BYTES + 1) such as 512 KB–1 MB) and raise LivePageVerificationError if exceeded (or stop once </head> is parsed).
+Medium
+publish/worker.py — make_publish_post_handler / handle_publish_post (canonical URL check bypassed)
+verify_live_page is called without expected_canonical_url=payload.canonical_url. Because verify_live_page falls back to target_canonical = expected_canonical_url or final_url, a redirect to an arbitrary page whose <link rel="canonical"> points to itself will pass verification as long as the title contains post.title.
+Fix: Pass expected_canonical_url=payload.canonical_url when payload.canonical_url is set, and verify that final_url matches the expected clinic domain.
+publish/worker.py — handle_publish_post and _handle_publish_failure (broad except Exception and unsanitized error persistence)
+Catching bare Exception treats programming bugs and DB errors as retryable publish failures, and persists raw str(exc) into PublishLog.detail and the send_publish_failure_alert job payload (risking leaking internal details or credentials if an upstream exception includes them).
+Fix: Catch only expected publish/verification exceptions (BridgeHttpError, BridgeRequestError, BridgeAuthError, LivePageVerificationError, RuntimeError) and sanitize/truncate error_message before logging or alerting.
+publish/worker.py — handle_publish_post (concurrent execution / duplicate publish risk)
+Post is fetched without a row lock and its status is not moved to PUBLISHING until after publisher.publish(payload) and verify_live_page(...) succeed. Concurrent workers or redelivered jobs can both observe SCHEDULED/PREVIEW_SENT and invoke publisher.publish twice.
+Fix: Lock the Post row (with_for_update()) when checking eligibility, or transition to PUBLISHING before calling the external publisher (and handle reverting/retrying from PUBLISHING on failure).
+publish/worker.py — handle_publish_post and enqueue_publish_post (retry_count validation and idempotency key scoping)
+retry_count = int(job.payload.get("retry_count", 0)) does not reject negative values, which would negatively index PUBLISH_RETRY_DELAYS_SECONDS and cause unexpected retry loops. Additionally, idempotency keys (publish_post:{post_id}, publish_confirmation:{post.id}, publish_failure_alert:{post.id}) omit clinic_id and post.version, risking collisions if a failed post is ever retried/republished or if keys are global across tenants.
+Fix: Validate retry_count >= 0 (raise ValueError otherwise) and include clinic_id (and post.version if posts can be republished) in idempotency keys.
+publish/worker.py — _build_publish_payload (unvalidated post.slug)
+f"{base_website}/blog/{post.slug}" interpolates post.slug directly without validating format or length (e.g., ../, query strings, or fragments).
+Fix: Validate post.slug against a strict allowlist regex (e.g., ^[a-z0-9]+(?:-[a-z0-9]+)*$) and maximum length before constructing URLs or calling the publisher.
+Low
+publish/worker.py — _HeadMetadataParser (captures <title> outside <head>)
+_HeadMetadataParser appends data from every <title> tag in the document, including inline <svg><title>...</title></svg> elements in <body>, which can corrupt actual_title.
+Fix: Track whether the parser is inside <head> (or stop capturing after the first </title> closes).
+tests/test_publish_worker.py (missing security and edge-case test coverage)
+The tests assert real behavior for redirects, held/paused skips, and the 5m/30m/2h retry schedule, but omit:
+Cross-tenant isolation (a job with clinic_id A targeting a post_id owned by clinic_id B).
+Retries triggered specifically by verify_live_page failure after a successful publisher.publish call.
+SSRF / disallowed URL scheme rejection in verify_live_page.
+Fix: Add dedicated tests for all three scenarios (using an explicit test-only allowlist for 127.0.0.1 once SSRF protection is added to verify_live_page).

@@ -1,0 +1,1101 @@
+﻿You are a security-minded code reviewer. This code was written by someone else. Do not rewrite it. List problems by severity (high, medium, low), each with the file, the line or function, and how to fix it. If you find nothing in a category, say so.
+
+Check: every query scoped by clinic_id; secrets never logged or stored in plain text; signatures compared in constant time; timestamps and nonces checked; inputs validated (slugs, sizes); errors not swallowed; retries safe to repeat; tests assert real behaviour and are not trivially passing; any API parameter or library function that looks invented.
+
+TASK-SPECIFIC FOCUS
+Task 13 (Publish worker and verification): held post / paused clinic checks; redirect following and SSRF/URL validation; retry idempotency and exact 5m/30m/2h backoff; failure alerting; tenant isolation by clinic_id.
+
+TASK SPEC
+### Task 13: Publish worker and verification
+
+**Build:** a job at the scheduled time. It checks the post is scheduled, not on hold, and the clinic is not paused. It calls the publisher, then verifies the live page: follows redirects, expects a 200 response, and checks the title and canonical URL. On success it saves the public URL, sets published and queues the confirmation. On failure it retries three times (5 minutes, 30 minutes, 2 hours), then sets failed and sends an alert.
+
+**Done when:** tests cover redirects, retries, and a held post never publishing.
+
+CODE
+
+publish/worker.py
+```python
+from __future__ import annotations
+
+import html
+import re
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from html.parser import HTMLParser
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.db.models import (
+    Clinic,
+    Job,
+    Post,
+    PostStatus,
+)
+from app.db.repositories import (
+    ALLOWED_POST_TRANSITIONS,
+    ClinicRepository,
+    JobRepository,
+    NotificationRepository,
+    PublishLogRepository,
+)
+from publish.publisher import (
+    FaqEntry,
+    Publisher,
+    PublishPayload,
+    build_bridge_publisher_for_clinic,
+)
+from workers.registry import JobHandler, JobRegistry
+
+PUBLISH_POST_JOB_TYPE = "publish_post"
+SEND_PUBLISH_CONFIRMATION_JOB_TYPE = "send_publish_confirmation"
+SEND_PUBLISH_FAILURE_ALERT_JOB_TYPE = "send_publish_failure_alert"
+
+PUBLISH_CONFIRMATION_NOTIFICATION = "publish_confirmation"
+PUBLISH_FAILURE_ALERT_NOTIFICATION = "publish_failure_alert"
+
+# 5 minutes, 30 minutes, 2 hours
+PUBLISH_RETRY_DELAYS_SECONDS: tuple[int, ...] = (300, 1800, 7200)
+MAX_PUBLISH_RETRIES = len(PUBLISH_RETRY_DELAYS_SECONDS)
+
+_ELIGIBLE_PUBLISH_STATUSES: frozenset[PostStatus] = frozenset(
+    {PostStatus.SCHEDULED, PostStatus.PREVIEW_SENT}
+)
+
+PublisherFactory = Callable[[Session, uuid.UUID], Publisher]
+NowFn = Callable[[], datetime]
+
+
+class LivePageVerificationError(RuntimeError):
+    """Raised when the published live page fails HTTP, title, or canonical checks."""
+
+
+@dataclass(frozen=True, slots=True)
+class LivePageVerificationResult:
+    final_url: str
+    status_code: int
+    title: str
+    canonical_url: str
+
+
+class _HeadMetadataParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._in_title = False
+        self._title_parts: list[str] = []
+        self.canonical_href: str | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        lower_tag = tag.lower()
+        if lower_tag == "title":
+            self._in_title = True
+            return
+        if lower_tag == "link" and self.canonical_href is None:
+            attr_map = {k.lower(): (v or "") for k, v in attrs}
+            rel_tokens = attr_map.get("rel", "").lower().split()
+            if "canonical" in rel_tokens and attr_map.get("href"):
+                self.canonical_href = attr_map["href"].strip()
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "title":
+            self._in_title = False
+
+    def handle_data(self, data: str) -> None:
+        if self._in_title:
+            self._title_parts.append(data)
+
+    @property
+    def title(self) -> str:
+        return _normalize_whitespace("".join(self._title_parts))
+
+
+def _normalize_whitespace(text: str) -> str:
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _normalize_url(url: str) -> str:
+    parsed = urllib.parse.urlsplit(url.strip())
+    scheme = parsed.scheme.lower()
+    netloc = parsed.netloc.lower()
+    path = parsed.path.rstrip("/") or "/"
+    return urllib.parse.urlunsplit((scheme, netloc, path, parsed.query, ""))
+
+
+def verify_live_page(
+    *,
+    url: str,
+    expected_title: str,
+    expected_canonical_url: str | None = None,
+    timeout_seconds: float = 15.0,
+) -> LivePageVerificationResult:
+    """Fetch the live URL (following redirects), expect HTTP 200, and check title + canonical."""
+    request = urllib.request.Request(
+        url,
+        method="GET",
+        headers={"User-Agent": "ClinicBlogPublisherVerifier/1.0"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout_seconds) as response:
+            status_code = int(response.status)
+            final_url = str(response.geturl())
+            charset = response.headers.get_content_charset() or "utf-8"
+            raw_body = response.read().decode(charset, errors="replace")
+    except urllib.error.HTTPError as exc:
+        raise LivePageVerificationError(f"Live page returned HTTP {exc.code} for {url}") from exc
+    except urllib.error.URLError as exc:
+        raise LivePageVerificationError(f"Failed to fetch live page {url}: {exc.reason}") from exc
+
+    if status_code != 200:
+        raise LivePageVerificationError(f"Expected HTTP 200 for {final_url}, got {status_code}")
+
+    parser = _HeadMetadataParser()
+    parser.feed(raw_body)
+    parser.close()
+
+    actual_title = parser.title
+    expected_title_norm = _normalize_whitespace(expected_title)
+    if not actual_title or expected_title_norm.lower() not in actual_title.lower():
+        raise LivePageVerificationError(
+            f"Live page title mismatch for {final_url}: "
+            f"expected {expected_title_norm!r}, got {actual_title!r}"
+        )
+
+    if not parser.canonical_href:
+        raise LivePageVerificationError(f"Live page missing canonical link tag at {final_url}")
+
+    resolved_canonical = urllib.parse.urljoin(final_url, parser.canonical_href)
+    target_canonical = expected_canonical_url or final_url
+    if _normalize_url(resolved_canonical) != _normalize_url(target_canonical):
+        raise LivePageVerificationError(
+            f"Live page canonical URL mismatch for {final_url}: "
+            f"expected {target_canonical!r}, got {resolved_canonical!r}"
+        )
+
+    return LivePageVerificationResult(
+        final_url=final_url,
+        status_code=status_code,
+        title=actual_title,
+        canonical_url=resolved_canonical,
+    )
+
+
+def _render_sections_to_html(sections: list[dict[str, Any]]) -> str:
+    parts: list[str] = []
+    for section in sections:
+        heading = str(section.get("heading") or "").strip()
+        body = str(section.get("body") or section.get("content") or "").strip()
+        if heading:
+            parts.append(f"<h2>{html.escape(heading)}</h2>")
+        if body:
+            for paragraph in [p.strip() for p in body.split("\n\n") if p.strip()]:
+                parts.append(f"<p>{html.escape(paragraph)}</p>")
+    return "\n".join(parts)
+
+
+def _build_publish_payload(
+    *,
+    clinic: Clinic,
+    post: Post,
+    published_at: datetime,
+) -> PublishPayload:
+    faqs = [
+        FaqEntry(
+            question=str(item.get("question") or "").strip(),
+            answer=str(item.get("answer") or "").strip(),
+        )
+        for item in (post.faqs or [])
+        if item.get("question") and item.get("answer")
+    ]
+    base_website = (clinic.website or "").rstrip("/")
+    canonical_url = f"{base_website}/blog/{post.slug}" if base_website else None
+    return PublishPayload(
+        slug=post.slug,
+        title=post.title,
+        meta_description=post.meta_description or "",
+        body_html=_render_sections_to_html(post.sections or []),
+        canonical_url=canonical_url,
+        faqs=faqs,
+        published_at=published_at.isoformat(),
+        author_name=clinic.name,
+    )
+
+
+def _transition_post_status(post: Post, target: PostStatus) -> None:
+    current = PostStatus(post.status)
+    allowed = ALLOWED_POST_TRANSITIONS.get(current, frozenset())
+    if target not in allowed:
+        raise ValueError(f"Invalid post status transition: {current.value} -> {target.value}")
+    post.status = target.value
+
+
+def _default_publisher_factory(session: Session, clinic_id: uuid.UUID) -> Publisher:
+    return build_bridge_publisher_for_clinic(ClinicRepository(session), clinic_id)
+
+
+def enqueue_publish_post(
+    job_repo: JobRepository,
+    *,
+    clinic_id: uuid.UUID,
+    post_id: uuid.UUID,
+    run_at: datetime,
+    retry_count: int = 0,
+) -> Job:
+    idempotency_key = (
+        f"publish_post:{post_id}:retry:{retry_count}"
+        if retry_count > 0
+        else f"publish_post:{post_id}"
+    )
+    return job_repo.enqueue(
+        clinic_id=clinic_id,
+        job_type=PUBLISH_POST_JOB_TYPE,
+        payload={"post_id": str(post_id), "retry_count": retry_count},
+        run_at=run_at,
+        idempotency_key=idempotency_key,
+    )
+
+
+def _handle_publish_failure(
+    *,
+    session: Session,
+    clinic_id: uuid.UUID,
+    post: Post,
+    retry_count: int,
+    error_message: str,
+    now: datetime,
+) -> None:
+    publish_log_repo = PublishLogRepository(session)
+    job_repo = JobRepository(session)
+
+    if retry_count < MAX_PUBLISH_RETRIES:
+        delay_seconds = PUBLISH_RETRY_DELAYS_SECONDS[retry_count]
+        next_retry = retry_count + 1
+        next_run_at = now + timedelta(seconds=delay_seconds)
+        publish_log_repo.create(
+            clinic_id,
+            post_id=post.id,
+            action="publish",
+            result="retry_scheduled",
+            detail={
+                "message": (
+                    f"Attempt {retry_count + 1} failed ({error_message}); "
+                    f"retry {next_retry}/{MAX_PUBLISH_RETRIES} scheduled in {delay_seconds}s"
+                ),
+                "retry": next_retry,
+                "delay_seconds": delay_seconds,
+            },
+        )
+        enqueue_publish_post(
+            job_repo,
+            clinic_id=clinic_id,
+            post_id=post.id,
+            run_at=next_run_at,
+            retry_count=next_retry,
+        )
+        return
+
+    _transition_post_status(post, PostStatus.FAILED)
+    publish_log_repo.create(
+        clinic_id,
+        post_id=post.id,
+        action="publish",
+        result="failed",
+        detail={"message": f"Exhausted {MAX_PUBLISH_RETRIES} retries: {error_message}"},
+    )
+    NotificationRepository(session).create(
+        clinic_id,
+        post_id=post.id,
+        notification_type=PUBLISH_FAILURE_ALERT_NOTIFICATION,
+        status="queued",
+    )
+    job_repo.enqueue(
+        clinic_id=clinic_id,
+        job_type=SEND_PUBLISH_FAILURE_ALERT_JOB_TYPE,
+        payload={"post_id": str(post.id), "error": error_message},
+        run_at=now,
+        idempotency_key=f"publish_failure_alert:{post.id}",
+    )
+
+
+def make_publish_post_handler(
+    *,
+    publisher_factory: PublisherFactory = _default_publisher_factory,
+    now_fn: NowFn = lambda: datetime.now(UTC),
+    verify_timeout_seconds: float = 15.0,
+) -> JobHandler:
+    """Create a JobHandler for publishing a scheduled post and verifying the live page."""
+
+    def handle_publish_post(session: Session, job: Job) -> None:
+        clinic_id = job.clinic_id
+        if clinic_id is None:
+            raise ValueError("publish_post job missing clinic_id")
+        raw_post_id = job.payload.get("post_id")
+        if not isinstance(raw_post_id, str):
+            raise ValueError("publish_post job payload missing string 'post_id'")
+        post_id = uuid.UUID(raw_post_id)
+        retry_count = int(job.payload.get("retry_count", 0))
+        now = now_fn()
+
+        clinic = session.execute(select(Clinic).where(Clinic.id == clinic_id)).scalar_one_or_none()
+        if clinic is None:
+            raise ValueError(f"Clinic {clinic_id} not found for publish_post job")
+
+        post = session.execute(
+            select(Post).where(Post.id == post_id, Post.clinic_id == clinic_id)
+        ).scalar_one_or_none()
+        if post is None:
+            raise ValueError(f"Post {post_id} not found for clinic {clinic_id} in publish_post job")
+
+        publish_log_repo = PublishLogRepository(session)
+
+        if clinic.paused:
+            publish_log_repo.create(
+                clinic_id,
+                post_id=post.id,
+                action="publish",
+                result="skipped",
+                detail={"message": "Clinic is paused"},
+            )
+            return
+
+        current_status = PostStatus(post.status)
+        if current_status not in _ELIGIBLE_PUBLISH_STATUSES:
+            publish_log_repo.create(
+                clinic_id,
+                post_id=post.id,
+                action="publish",
+                result="skipped",
+                detail={
+                    "message": (f"Post status is {current_status.value}; not eligible for publish")
+                },
+            )
+            return
+
+        payload = _build_publish_payload(clinic=clinic, post=post, published_at=now)
+        try:
+            publisher = publisher_factory(session, clinic_id)
+            publish_result = publisher.publish(payload)
+            if not publish_result.ok or not publish_result.url:
+                raise RuntimeError(f"Publisher returned non-ok result for slug {post.slug!r}")
+            verified = verify_live_page(
+                url=publish_result.url,
+                expected_title=post.title,
+                timeout_seconds=verify_timeout_seconds,
+            )
+        except Exception as exc:
+            _handle_publish_failure(
+                session=session,
+                clinic_id=clinic_id,
+                post=post,
+                retry_count=retry_count,
+                error_message=str(exc),
+                now=now,
+            )
+            return
+
+        if PostStatus(post.status) == PostStatus.SCHEDULED:
+            _transition_post_status(post, PostStatus.PREVIEW_SENT)
+        _transition_post_status(post, PostStatus.PUBLISHING)
+        post.public_url = verified.final_url
+        _transition_post_status(post, PostStatus.PUBLISHED)
+
+        publish_log_repo.create(
+            clinic_id,
+            post_id=post.id,
+            action="publish",
+            result="success",
+            detail={"public_url": verified.final_url},
+        )
+        NotificationRepository(session).create(
+            clinic_id,
+            post_id=post.id,
+            notification_type=PUBLISH_CONFIRMATION_NOTIFICATION,
+            status="queued",
+        )
+        JobRepository(session).enqueue(
+            clinic_id=clinic_id,
+            job_type=SEND_PUBLISH_CONFIRMATION_JOB_TYPE,
+            payload={"post_id": str(post.id), "public_url": verified.final_url},
+            run_at=now,
+            idempotency_key=f"publish_confirmation:{post.id}",
+        )
+
+    return handle_publish_post
+
+
+def register_publish_worker(
+    registry: JobRegistry,
+    *,
+    publisher_factory: PublisherFactory = _default_publisher_factory,
+    now_fn: NowFn = lambda: datetime.now(UTC),
+    verify_timeout_seconds: float = 15.0,
+) -> None:
+    registry.register(
+        PUBLISH_POST_JOB_TYPE,
+        make_publish_post_handler(
+            publisher_factory=publisher_factory,
+            now_fn=now_fn,
+            verify_timeout_seconds=verify_timeout_seconds,
+        ),
+    )
+```
+
+publish/__init__.py
+```python
+from publish.publisher import (
+    BridgeAuthError,
+    BridgeHttpError,
+    BridgePublisher,
+    BridgeRequestError,
+    FaqEntry,
+    Publisher,
+    PublishPayload,
+    PublishResult,
+    UnpublishResult,
+    VerifyResult,
+    build_bridge_publisher_for_clinic,
+)
+from publish.worker import (
+    MAX_PUBLISH_RETRIES,
+    PUBLISH_CONFIRMATION_NOTIFICATION,
+    PUBLISH_FAILURE_ALERT_NOTIFICATION,
+    PUBLISH_POST_JOB_TYPE,
+    PUBLISH_RETRY_DELAYS_SECONDS,
+    SEND_PUBLISH_CONFIRMATION_JOB_TYPE,
+    SEND_PUBLISH_FAILURE_ALERT_JOB_TYPE,
+    LivePageVerificationError,
+    LivePageVerificationResult,
+    enqueue_publish_post,
+    make_publish_post_handler,
+    register_publish_worker,
+    verify_live_page,
+)
+
+__all__ = [
+    "MAX_PUBLISH_RETRIES",
+    "PUBLISH_CONFIRMATION_NOTIFICATION",
+    "PUBLISH_FAILURE_ALERT_NOTIFICATION",
+    "PUBLISH_POST_JOB_TYPE",
+    "PUBLISH_RETRY_DELAYS_SECONDS",
+    "SEND_PUBLISH_CONFIRMATION_JOB_TYPE",
+    "SEND_PUBLISH_FAILURE_ALERT_JOB_TYPE",
+    "BridgeAuthError",
+    "BridgeHttpError",
+    "BridgePublisher",
+    "BridgeRequestError",
+    "FaqEntry",
+    "LivePageVerificationError",
+    "LivePageVerificationResult",
+    "PublishPayload",
+    "PublishResult",
+    "Publisher",
+    "UnpublishResult",
+    "VerifyResult",
+    "build_bridge_publisher_for_clinic",
+    "enqueue_publish_post",
+    "make_publish_post_handler",
+    "register_publish_worker",
+    "verify_live_page",
+]
+```
+
+tests/test_publish_worker.py
+```python
+from __future__ import annotations
+
+import os
+import threading
+import uuid
+from collections.abc import Generator
+from datetime import UTC, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+
+import pytest
+from sqlalchemy import delete, select
+from sqlalchemy.engine import Engine
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.db.models import (
+    Clinic,
+    Job,
+    JobStatus,
+    Notification,
+    Post,
+    PostStatus,
+    PublishLog,
+)
+from app.db.repositories import JobRepository
+from app.db.session import create_db_engine, create_session_factory, get_database_url
+from publish.publisher import (
+    BridgeHttpError,
+    PublishPayload,
+    PublishResult,
+    UnpublishResult,
+    VerifyResult,
+)
+from publish.worker import (
+    PUBLISH_CONFIRMATION_NOTIFICATION,
+    PUBLISH_FAILURE_ALERT_NOTIFICATION,
+    PUBLISH_POST_JOB_TYPE,
+    PUBLISH_RETRY_DELAYS_SECONDS,
+    SEND_PUBLISH_CONFIRMATION_JOB_TYPE,
+    SEND_PUBLISH_FAILURE_ALERT_JOB_TYPE,
+    LivePageVerificationError,
+    enqueue_publish_post,
+    make_publish_post_handler,
+    register_publish_worker,
+    verify_live_page,
+)
+from workers.registry import JobRegistry
+from workers.runner import JobRunner, WorkerConfig
+
+
+class _FakePublisher:
+    def __init__(
+        self,
+        *,
+        result_url: str = "",
+        fail_count: int = 0,
+        error: Exception | None = None,
+    ) -> None:
+        self.result_url = result_url
+        self.fail_count = fail_count
+        self.error = error or BridgeHttpError(502, "bridge returned 502")
+        self.calls: list[PublishPayload] = []
+
+    def publish(self, payload: PublishPayload) -> PublishResult:
+        self.calls.append(payload)
+        if len(self.calls) <= self.fail_count:
+            raise self.error
+        return PublishResult(
+            slug=payload.slug,
+            url=self.result_url,
+            action="publish",
+            ok=True,
+        )
+
+    def update(self, payload: PublishPayload) -> PublishResult:
+        return self.publish(payload)
+
+    def unpublish(self, slug: str) -> UnpublishResult:
+        return UnpublishResult(slug=slug, removed=True, ok=True)
+
+    def verify(self, slug: str) -> VerifyResult:
+        return VerifyResult(slug=slug, url=self.result_url, exists=True, status_code=200)
+
+
+class _TestPageServer:
+    def __init__(self) -> None:
+        self.routes: dict[str, tuple[int, dict[str, str], str]] = {}
+        server_ref = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                route = server_ref.routes.get(self.path)
+                if route is None:
+                    self.send_response(404)
+                    self.end_headers()
+                    self.wfile.write(b"Not found")
+                    return
+                status_code, headers, body = route
+                self.send_response(status_code)
+                for key, value in headers.items():
+                    self.send_header(key, value)
+                self.end_headers()
+                self.wfile.write(body.encode("utf-8"))
+
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        host, port = self._httpd.server_address[:2]
+        host_str = host.decode("ascii") if isinstance(host, bytes) else host
+        self.base_url = f"http://{host_str}:{port}"
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+        self._thread.start()
+
+    def set_route(
+        self,
+        path: str,
+        *,
+        status: int = 200,
+        headers: dict[str, str] | None = None,
+        body: str = "",
+    ) -> None:
+        self.routes[path] = (status, headers or {"Content-Type": "text/html"}, body)
+
+    def close(self) -> None:
+        self._httpd.shutdown()
+        self._httpd.server_close()
+        self._thread.join(timeout=2)
+
+
+@pytest.fixture
+def page_server() -> Generator[_TestPageServer, None, None]:
+    server = _TestPageServer()
+    try:
+        yield server
+    finally:
+        server.close()
+
+
+@pytest.fixture(scope="module")
+def db_engine() -> Generator[Engine, None, None]:
+    db_url = os.environ.get("TEST_DATABASE_URL") or get_database_url()
+    engine = create_db_engine(db_url)
+    try:
+        with engine.connect():
+            pass
+    except OperationalError as exc:
+        if os.environ.get("ALLOW_DB_SKIP") == "1":
+            pytest.skip(f"Database unavailable: {exc}")
+        raise
+    yield engine
+    engine.dispose()
+
+
+@pytest.fixture
+def session_factory(db_engine: Engine) -> sessionmaker[Session]:
+    return create_session_factory(db_engine)
+
+
+def _create_clinic_and_post(
+    session: Session,
+    *,
+    website: str,
+    status: PostStatus = PostStatus.SCHEDULED,
+    paused: bool = False,
+    title: str = "Physiotherapy for Lower Back Pain",
+    slug: str = "physiotherapy-lower-back-pain",
+) -> tuple[Clinic, Post]:
+    clinic = Clinic(
+        id=uuid.uuid4(),
+        name="Harbour Physio Clinic",
+        website=website,
+        niche="physiotherapy",
+        timezone="UTC",
+        paused=paused,
+        whatsapp_number="+14155550101",
+        whatsapp_consent=True,
+        bridge_url=f"{website.rstrip('/')}/bridge.php",
+        bridge_secret_encrypted="encrypted-placeholder",
+        profile={},
+    )
+    session.add(clinic)
+    session.flush()
+
+    post = Post(
+        id=uuid.uuid4(),
+        clinic_id=clinic.id,
+        status=status.value,
+        version=1,
+        title=title,
+        slug=slug,
+        meta_description="Evidence-based physiotherapy guide for lower back pain.",
+        h1=title,
+        summary="A concise guide to managing lower back pain.",
+        sections=[
+            {
+                "heading": "What Causes Lower Back Pain",
+                "body": "Mechanical strain and prolonged sitting are common triggers.",
+            }
+        ],
+        faqs=[
+            {
+                "question": "How long does recovery take?",
+                "answer": "Many cases improve within a few weeks of guided movement.",
+            }
+        ],
+        internal_links=[],
+        cta={},
+        claims=[],
+        scorecard={},
+    )
+    session.add(post)
+    session.flush()
+    return clinic, post
+
+
+def _cleanup_clinic(session_factory: sessionmaker[Session], clinic_id: uuid.UUID) -> None:
+    with session_factory() as session:
+        session.execute(delete(PublishLog).where(PublishLog.clinic_id == clinic_id))
+        session.execute(delete(Notification).where(Notification.clinic_id == clinic_id))
+        session.execute(delete(Job).where(Job.clinic_id == clinic_id))
+        session.execute(delete(Post).where(Post.clinic_id == clinic_id))
+        session.execute(delete(Clinic).where(Clinic.id == clinic_id))
+        session.commit()
+
+
+def test_verify_live_page_follows_redirects_and_checks_title_and_canonical(
+    page_server: _TestPageServer,
+) -> None:
+    final_url = f"{page_server.base_url}/blog/final-article"
+    page_server.set_route(
+        "/old-slug",
+        status=301,
+        headers={"Location": "/blog/intermediate"},
+    )
+    page_server.set_route(
+        "/blog/intermediate",
+        status=302,
+        headers={"Location": "/blog/final-article"},
+    )
+    page_server.set_route(
+        "/blog/final-article",
+        status=200,
+        body=(
+            "<!doctype html><html><head>"
+            "<title>Physiotherapy for Lower Back Pain | Harbour Physio</title>"
+            f'<link rel="canonical" href="{final_url}">'
+            "</head><body><h1>Physiotherapy for Lower Back Pain</h1></body></html>"
+        ),
+    )
+
+    verified = verify_live_page(
+        url=f"{page_server.base_url}/old-slug",
+        expected_title="Physiotherapy for Lower Back Pain",
+        expected_canonical_url=final_url,
+    )
+    assert verified.final_url == final_url
+    assert verified.status_code == 200
+    assert "Physiotherapy for Lower Back Pain" in verified.title
+    assert verified.canonical_url == final_url
+
+
+def test_verify_live_page_rejects_title_or_canonical_mismatch(
+    page_server: _TestPageServer,
+) -> None:
+    bad_title_url = f"{page_server.base_url}/blog/bad-title"
+    page_server.set_route(
+        "/blog/bad-title",
+        status=200,
+        body=(
+            "<html><head><title>Unrelated Page</title>"
+            f'<link rel="canonical" href="{bad_title_url}">'
+            "</head><body></body></html>"
+        ),
+    )
+    with pytest.raises(LivePageVerificationError, match="title"):
+        verify_live_page(
+            url=bad_title_url,
+            expected_title="Expected Post Title",
+            expected_canonical_url=bad_title_url,
+        )
+
+    bad_canonical_url = f"{page_server.base_url}/blog/bad-canonical"
+    page_server.set_route(
+        "/blog/bad-canonical",
+        status=200,
+        body=(
+            "<html><head><title>Expected Post Title</title>"
+            '<link rel="canonical" href="https://other.example/wrong">'
+            "</head><body></body></html>"
+        ),
+    )
+    with pytest.raises(LivePageVerificationError, match="canonical"):
+        verify_live_page(
+            url=bad_canonical_url,
+            expected_title="Expected Post Title",
+            expected_canonical_url=bad_canonical_url,
+        )
+
+
+def test_publish_worker_follows_redirect_marks_published_and_queues_confirmation(
+    session_factory: sessionmaker[Session],
+    page_server: _TestPageServer,
+) -> None:
+    final_url = f"{page_server.base_url}/blog/physiotherapy-lower-back-pain"
+    redirect_url = f"{page_server.base_url}/redirect/physiotherapy-lower-back-pain"
+    page_server.set_route(
+        "/redirect/physiotherapy-lower-back-pain",
+        status=301,
+        headers={"Location": "/blog/physiotherapy-lower-back-pain"},
+    )
+    page_server.set_route(
+        "/blog/physiotherapy-lower-back-pain",
+        status=200,
+        body=(
+            "<html><head>"
+            "<title>Physiotherapy for Lower Back Pain | Harbour Physio Clinic</title>"
+            f'<link rel="canonical" href="{final_url}">'
+            "</head><body><p>Live content</p></body></html>"
+        ),
+    )
+
+    now = datetime(2026, 6, 1, 9, 0, tzinfo=UTC)
+    fake_publisher = _FakePublisher(result_url=redirect_url)
+
+    with session_factory() as session:
+        clinic, post = _create_clinic_and_post(
+            session,
+            website=page_server.base_url,
+            status=PostStatus.SCHEDULED,
+        )
+        enqueue_publish_post(
+            JobRepository(session),
+            clinic_id=clinic.id,
+            post_id=post.id,
+            run_at=now,
+        )
+        session.commit()
+        clinic_id, post_id = clinic.id, post.id
+
+    try:
+        registry = JobRegistry()
+        register_publish_worker(
+            registry,
+            publisher_factory=lambda _session, _clinic_id: fake_publisher,
+            now_fn=lambda: now,
+        )
+        runner = JobRunner(
+            session_factory=session_factory,
+            registry=registry,
+            config=WorkerConfig(),
+            clock=lambda: now,
+        )
+        result = runner.run_once()
+        assert result is not None
+        assert result.status == JobStatus.COMPLETED
+        assert len(fake_publisher.calls) == 1
+
+        with session_factory() as session:
+            refreshed = session.execute(
+                select(Post).where(Post.id == post_id, Post.clinic_id == clinic_id)
+            ).scalar_one()
+            assert refreshed.status == PostStatus.PUBLISHED.value
+            assert refreshed.public_url == final_url
+
+            notifications = (
+                session.execute(
+                    select(Notification).where(
+                        Notification.clinic_id == clinic_id,
+                        Notification.post_id == post_id,
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert len(notifications) == 1
+            assert notifications[0].type == PUBLISH_CONFIRMATION_NOTIFICATION
+
+            confirm_jobs = (
+                session.execute(
+                    select(Job).where(
+                        Job.clinic_id == clinic_id,
+                        Job.type == SEND_PUBLISH_CONFIRMATION_JOB_TYPE,
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert len(confirm_jobs) == 1
+            assert confirm_jobs[0].payload["public_url"] == final_url
+    finally:
+        _cleanup_clinic(session_factory, clinic_id)
+
+
+@pytest.mark.parametrize(
+    ("status", "paused"),
+    [
+        (PostStatus.ON_HOLD, False),
+        (PostStatus.HELD_FOR_REVIEW, False),
+        (PostStatus.SCHEDULED, True),
+    ],
+)
+def test_held_post_or_paused_clinic_never_publishes(
+    session_factory: sessionmaker[Session],
+    page_server: _TestPageServer,
+    status: PostStatus,
+    paused: bool,
+) -> None:
+    now = datetime(2026, 6, 1, 9, 0, tzinfo=UTC)
+    fake_publisher = _FakePublisher(result_url=f"{page_server.base_url}/blog/should-not-publish")
+
+    with session_factory() as session:
+        clinic, post = _create_clinic_and_post(
+            session,
+            website=page_server.base_url,
+            status=status,
+            paused=paused,
+        )
+        enqueue_publish_post(
+            JobRepository(session),
+            clinic_id=clinic.id,
+            post_id=post.id,
+            run_at=now,
+        )
+        session.commit()
+        clinic_id, post_id = clinic.id, post.id
+
+    try:
+        registry = JobRegistry()
+        registry.register(
+            PUBLISH_POST_JOB_TYPE,
+            make_publish_post_handler(
+                publisher_factory=lambda _session, _clinic_id: fake_publisher,
+                now_fn=lambda: now,
+            ),
+        )
+        runner = JobRunner(
+            session_factory=session_factory,
+            registry=registry,
+            config=WorkerConfig(),
+            clock=lambda: now,
+        )
+        result = runner.run_once()
+        assert result is not None
+        assert result.status == JobStatus.COMPLETED
+        assert fake_publisher.calls == []
+
+        with session_factory() as session:
+            refreshed = session.execute(
+                select(Post).where(Post.id == post_id, Post.clinic_id == clinic_id)
+            ).scalar_one()
+            assert refreshed.status == status.value
+            assert refreshed.public_url is None
+
+            queued_followups = (
+                session.execute(
+                    select(Job).where(
+                        Job.clinic_id == clinic_id,
+                        Job.status == JobStatus.QUEUED.value,
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert queued_followups == []
+    finally:
+        _cleanup_clinic(session_factory, clinic_id)
+
+
+def test_publish_worker_retries_5m_30m_2h_then_marks_failed_and_alerts(
+    session_factory: sessionmaker[Session],
+    page_server: _TestPageServer,
+) -> None:
+    current_time = datetime(2026, 6, 1, 9, 0, tzinfo=UTC)
+    fake_publisher = _FakePublisher(
+        result_url=f"{page_server.base_url}/blog/failing-post",
+        fail_count=10,
+    )
+
+    with session_factory() as session:
+        clinic, post = _create_clinic_and_post(
+            session,
+            website=page_server.base_url,
+            status=PostStatus.PREVIEW_SENT,
+        )
+        enqueue_publish_post(
+            JobRepository(session),
+            clinic_id=clinic.id,
+            post_id=post.id,
+            run_at=current_time,
+        )
+        session.commit()
+        clinic_id, post_id = clinic.id, post.id
+
+    try:
+        registry = JobRegistry()
+        register_publish_worker(
+            registry,
+            publisher_factory=lambda _session, _clinic_id: fake_publisher,
+            now_fn=lambda: current_time,
+        )
+        runner = JobRunner(
+            session_factory=session_factory,
+            registry=registry,
+            config=WorkerConfig(),
+            clock=lambda: current_time,
+        )
+
+        # Attempts 0, 1, 2 should schedule retries at +5m, +30m, +2h.
+        for retry_index, expected_delay in enumerate(PUBLISH_RETRY_DELAYS_SECONDS, start=1):
+            exec_result = runner.run_once()
+            assert exec_result is not None
+            assert exec_result.status == JobStatus.COMPLETED
+
+            with session_factory() as session:
+                refreshed = session.execute(
+                    select(Post).where(Post.id == post_id, Post.clinic_id == clinic_id)
+                ).scalar_one()
+                assert refreshed.status == PostStatus.PREVIEW_SENT.value
+
+                next_jobs = (
+                    session.execute(
+                        select(Job).where(
+                            Job.clinic_id == clinic_id,
+                            Job.type == PUBLISH_POST_JOB_TYPE,
+                            Job.status == JobStatus.QUEUED.value,
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                assert len(next_jobs) == 1
+                assert next_jobs[0].payload["retry_count"] == retry_index
+                expected_run_at = current_time + timedelta(seconds=expected_delay)
+                assert next_jobs[0].run_at == expected_run_at
+
+            current_time = current_time + timedelta(seconds=expected_delay)
+
+        # Final attempt (retry_count == 3) exhausts retries -> FAILED + alert.
+        final_result = runner.run_once()
+        assert final_result is not None
+        assert final_result.status == JobStatus.COMPLETED
+        assert len(fake_publisher.calls) == 4
+
+        with session_factory() as session:
+            refreshed = session.execute(
+                select(Post).where(Post.id == post_id, Post.clinic_id == clinic_id)
+            ).scalar_one()
+            assert refreshed.status == PostStatus.FAILED.value
+
+            remaining_publish_jobs = (
+                session.execute(
+                    select(Job).where(
+                        Job.clinic_id == clinic_id,
+                        Job.type == PUBLISH_POST_JOB_TYPE,
+                        Job.status == JobStatus.QUEUED.value,
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert remaining_publish_jobs == []
+
+            alert_jobs = (
+                session.execute(
+                    select(Job).where(
+                        Job.clinic_id == clinic_id,
+                        Job.type == SEND_PUBLISH_FAILURE_ALERT_JOB_TYPE,
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert len(alert_jobs) == 1
+            assert alert_jobs[0].payload["post_id"] == str(post_id)
+
+            alert_notifications = (
+                session.execute(
+                    select(Notification).where(
+                        Notification.clinic_id == clinic_id,
+                        Notification.post_id == post_id,
+                        Notification.type == PUBLISH_FAILURE_ALERT_NOTIFICATION,
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert len(alert_notifications) == 1
+    finally:
+        _cleanup_clinic(session_factory, clinic_id)
+```

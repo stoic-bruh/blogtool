@@ -1,0 +1,1 @@
+Saved from Writer Gemini chat (T13). See tests/test_publish_worker.py, publish/worker.py, publish/__init__.py.

@@ -1,0 +1,32 @@
+Here are the exact answers to your questions:
+
+1. `app/db/models.py` & `app/db/repositories.py`:
+   - `PostStatus` values: `PLANNED`, `DRAFTING`, `DRAFTED`, `CHECKING`, `HELD_FOR_REVIEW`, `APPROVED`, `SCHEDULED`, `PREVIEW_SENT`, `ON_HOLD`, `PUBLISHING`, `PUBLISHED`, `FAILED`.
+   - `ALLOWED_POST_TRANSITIONS`:
+     - `SCHEDULED` -> `{PREVIEW_SENT, ON_HOLD, FAILED}`
+     - `PREVIEW_SENT` -> `{ON_HOLD, PUBLISHING, FAILED}`
+     - `ON_HOLD` -> `{APPROVED, SCHEDULED, PUBLISHING}`
+     - `PUBLISHING` -> `{PUBLISHED, FAILED}`
+     - `PUBLISHED` -> `{}`
+     - `FAILED` -> `{DRAFTING, CHECKING, APPROVED}`
+     (Note: if a post is in `SCHEDULED` when the publish job runs, transition `SCHEDULED` -> `PREVIEW_SENT` -> `PUBLISHING` -> `PUBLISHED`, or if already in `PREVIEW_SENT`, transition `PREVIEW_SENT` -> `PUBLISHING` -> `PUBLISHED`. Never publish if `ON_HOLD` or `HELD_FOR_REVIEW` or any non-scheduled/non-preview-sent state.)
+   - `Post` columns: `id`, `clinic_id`, `plan_item_id`, `status`, `version`, `title`, `slug`, `meta_description`, `h1`, `summary`, `sections` (`list[dict[str, Any]]` with `heading` and `body`/`content`), `faqs` (`list[dict[str, Any]]` with `question` and `answer`), `internal_links`, `cta`, `claims`, `scorecard`, `public_url` (`str | None`), `created_at`, `updated_at`. (Note: `Post` has no `published_at` or `scheduled_for` column.)
+   - `Clinic` columns: `id`, `name`, `website`, `niche`, `timezone`, `paused` (`bool`), `whatsapp_number`, `whatsapp_consent`, `whatsapp_consent_at`, `bridge_url`, `bridge_secret_encrypted`, `profile` (`dict[str, Any]`).
+   - `PublishLogRepository(session).create(clinic_id, *, post_id, action, result, detail=None)`
+   - `NotificationRepository(session).create(clinic_id, *, post_id, notification_type, status="queued", provider_message_id=None)`
+
+2. `workers/runner.py` & `workers/registry.py`:
+   - `JobHandler = Callable[[Session, Job], None]`.
+   - `JobRunner.run_once()` claims due `Job` (`status == 'queued'`, `run_at <= now`), calls `handler(session, job)`, and commits. If `handler` raises, `JobRunner` rolls back `session` and uses uniform `WorkerConfig` exponential backoff.
+   - Therefore, do NOT modify `workers/runner.py`. Handle the 3 custom retries (`5 minutes = 300s`, `30 minutes = 1800s`, `2 hours = 7200s`) inside `publish/worker.py`: catch publish/verification errors, record a `PublishLog`, and if `retry_count < 3`, enqueue the next retry job via `JobRepository.enqueue(..., run_at=now + delay, idempotency_key=...)` with `retry_count + 1` in `payload` and return cleanly so `session.commit()` persists it; when `retry_count >= 3`, transition `Post` to `PostStatus.FAILED`, record a `PublishLog`, and send/queue the failure alert.
+
+3. `publish/publisher.py`:
+   - `PublishPayload(slug, title, meta_description, body_html, canonical_url=None, faqs=[], published_at=None, author_name=None)`
+   - `PublishResult(slug, url, action, ok=True)`
+   - `build_bridge_publisher_for_clinic(clinic_repo, clinic_id, timeout_seconds=...)`
+
+4. Runtime HTTP & Confirmation/Alerting:
+   - `httpx` is dev-only in `pyproject.toml`. Use Python stdlib `urllib.request` (which follows HTTP 301/302/307/308 redirects by default) + `html.parser.HTMLParser` for live-page verification so no new runtime dependency is added.
+   - For both confirmation (on success) and alert (after 3 failed retries): create a `Notification` row via `NotificationRepository.create(...)` AND enqueue a job via `JobRepository.enqueue(...)` (e.g. `send_publish_confirmation` and `send_publish_failure_alert`).
+
+Approved. Now write the tests and the code, following the output format exactly. Every file complete, path on its own line above each code block, then the commands to run.

@@ -1,0 +1,44 @@
+The checks failed with the following real output. Also note:
+- `ALLOWED_POST_TRANSITIONS` is in `app.db.repositories` (and `PostRepository(session).transition_status(clinic_id, post.id, target)` is the standard helper).
+- `Post.status` is stored as `str` (`PostStatus(post.status)` to convert to enum).
+- `PublishLogRepository.create(..., detail=...)` expects `dict[str, Any] | None`, not `str`.
+- `job.clinic_id` is `UUID | None`, so guard `if clinic_id is None: raise ValueError(...)`.
+- `BridgeHttpError(status_code: int, message: str)`, `UnpublishResult(slug=..., removed=True, ok=True)`, `VerifyResult(slug=..., url=..., exists=True, status_code=200)`.
+- `JobRunner` takes `clock=...` (not `now_fn`), `WorkerConfig()` has no `worker_id`, `JobExecutionResult` has `status: JobStatus` (not `succeeded`).
+- ORM column names: `Notification.type` (not `notification_type`), `Job.type` (not `job_type`).
+
+Command output:
+```
+RUF022 [*] `__all__` is not sorted --> publish\__init__.py:30:11
+RUF100 [*] Unused `noqa` directive (non-enabled: `A002`) --> tests\test_publish_worker.py:106:70
+
+mypy output:
+publish\worker.py:18: error: Module "app.db.models" has no attribute "ALLOWED_POST_TRANSITIONS"  [attr-defined]
+publish\worker.py:215: error: "str" has no attribute "value"  [attr-defined]
+publish\worker.py:267: error: Argument "detail" to "create" of "PublishLogRepository" has incompatible type "str"; expected "dict[str, Any] | None"  [arg-type]
+publish\worker.py:286: error: Argument "detail" to "create" of "PublishLogRepository" has incompatible type "str"; expected "dict[str, Any] | None"  [arg-type]
+publish\worker.py:334: error: Argument 1 to "create" of "PublishLogRepository" has incompatible type "UUID | None"; expected "UUID"  [arg-type]
+publish\worker.py:338: error: Argument "detail" to "create" of "PublishLogRepository" has incompatible type "str"; expected "dict[str, Any] | None"  [arg-type]
+publish\worker.py:344: error: Argument 1 to "create" of "PublishLogRepository" has incompatible type "UUID | None"; expected "UUID"  [arg-type]
+publish\worker.py:348: error: Argument "detail" to "create" of "PublishLogRepository" has incompatible type "str"; expected "dict[str, Any] | None"  [arg-type]
+publish\worker.py:348: error: "str" has no attribute "value"  [attr-defined]
+publish\worker.py:354: error: Argument 2 has incompatible type "UUID | None"; expected "UUID"  [arg-type]
+publish\worker.py:366: error: Argument "clinic_id" to "_handle_publish_failure" has incompatible type "UUID | None"; expected "UUID"  [arg-type]
+publish\worker.py:381: error: Argument 1 to "create" of "PublishLogRepository" has incompatible type "UUID | None"; expected "UUID"  [arg-type]
+publish\worker.py:385: error: Argument "detail" to "create" of "PublishLogRepository" has incompatible type "str"; expected "dict[str, Any] | None"  [arg-type]
+publish\worker.py:388: error: Argument 1 to "create" of "NotificationRepository" has incompatible type "UUID | None"; expected "UUID"  [arg-type]
+publish\worker.py:394: error: Argument "clinic_id" to "enqueue" of "JobRepository" has incompatible type "UUID | None"; expected "UUID"  [arg-type]
+tests\test_publish_worker.py:62: error: "BridgeHttpError" gets multiple values for keyword argument "status_code"  [misc]
+tests\test_publish_worker.py:62: error: Missing positional argument "message" in call to "BridgeHttpError"  [call-arg]
+tests\test_publish_worker.py:62: error: Argument 1 to "BridgeHttpError" has incompatible type "str"; expected "int"  [arg-type]
+tests\test_publish_worker.py:80: error: Missing positional argument "removed" in call to "UnpublishResult"  [call-arg]
+tests\test_publish_worker.py:83: error: Unexpected keyword argument "ok" for "VerifyResult"  [call-arg]
+tests\test_publish_worker.py:111: error: If x = b'abc' then f"{x}" produces "b'abc'", not "abc"  [str-bytes-safe]
+tests\test_publish_worker.py:346: error: Unexpected keyword argument "now_fn" for "JobRunner"  [call-arg]
+tests\test_publish_worker.py:349: error: Unexpected keyword argument "worker_id" for "WorkerConfig"  [call-arg]
+tests\test_publish_worker.py:354: error: "JobExecutionResult" has no attribute "succeeded"  [attr-defined]
+tests\test_publish_worker.py:375: error: "Notification" has no attribute "notification_type"  [attr-defined]
+tests\test_publish_worker.py:381: error: "type[Job]" has no attribute "job_type"  [attr-defined]
+```
+
+Please return the fixed full files (`tests/test_publish_worker.py`, `publish/worker.py`, `publish/__init__.py`) following the output format exactly.
