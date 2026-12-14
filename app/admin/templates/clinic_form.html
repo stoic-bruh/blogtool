@@ -1,0 +1,81 @@
+{% extends "base.html" %}
+{% block title %}{{ 'Edit Clinic' if mode == 'edit' else 'New Clinic' }}{% endblock %}
+{% block content %}
+<h1>{{ 'Edit Clinic' if mode == 'edit' else 'Onboard New Clinic' }}</h1>
+<div class="card">
+  {% if error %}
+  <div class="error">{{ error }}</div>
+  {% endif %}
+  <form method="post" action="{{ '/admin/clinics/' ~ clinic_id ~ '/edit' if mode == 'edit' else '/admin/clinics/new' }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+
+    <label for="name">Clinic Name</label>
+    <input id="name" name="name" type="text" required value="{{ form.get('name', '') }}">
+
+    <label for="niche">Niche</label>
+    <input id="niche" name="niche" type="text" required value="{{ form.get('niche', '') }}" placeholder="physiotherapy, dental">
+
+    <label for="city">City</label>
+    <input id="city" name="city" type="text" value="{{ form.get('city', '') }}">
+
+    <label for="state">State</label>
+    <input id="state" name="state" type="text" value="{{ form.get('state', '') }}">
+
+    <label for="country">Country</label>
+    <input id="country" name="country" type="text" value="{{ form.get('country', 'India') }}">
+
+    <label for="address">Address</label>
+    <input id="address" name="address" type="text" value="{{ form.get('address', '') }}">
+
+    <label for="phone">Phone (E.164)</label>
+    <input id="phone" name="phone" type="text" value="{{ form.get('phone', '') }}" placeholder="+919876543210">
+
+    <label for="website_url">Website URL</label>
+    <input id="website_url" name="website_url" type="text" value="{{ form.get('website_url', '') }}" placeholder="https://example.com">
+
+    <label for="whatsapp_number">WhatsApp Number (E.164)</label>
+    <input id="whatsapp_number" name="whatsapp_number" type="text" value="{{ form.get('whatsapp_number', '') }}" placeholder="+919876543210">
+
+    <label>
+      <input type="checkbox" name="whatsapp_consent" {% if form.get('whatsapp_consent') %}checked{% endif %}>
+      WhatsApp consent obtained
+    </label>
+
+    <label for="timezone">Timezone (IANA)</label>
+    <input id="timezone" name="timezone" type="text" value="{{ form.get('timezone', 'Asia/Kolkata') }}">
+
+    <label for="posting_days">Posting Days (comma-separated, e.g. mon,thu)</label>
+    <input id="posting_days" name="posting_days" type="text" value="{{ form.get('posting_days', 'mon,thu') }}">
+
+    <label for="posting_time">Posting Time (HH:MM 24h)</label>
+    <input id="posting_time" name="posting_time" type="text" value="{{ form.get('posting_time', '09:00') }}">
+
+    <label for="posts_per_month">Posts per Month</label>
+    <input id="posts_per_month" name="posts_per_month" type="number" min="1" max="31" value="{{ form.get('posts_per_month', 4) }}">
+
+    <label for="tone">Tone</label>
+    <input id="tone" name="tone" type="text" value="{{ form.get('tone', '') }}">
+
+    <label for="avoid_list">Avoid List (comma-separated)</label>
+    <input id="avoid_list" name="avoid_list" type="text" value="{{ form.get('avoid_list', '') }}">
+
+    <h3>Common Patient Questions (5 required)</h3>
+    {% for idx in range(1, 6) %}
+    <label for="question_{{ idx }}">Question {{ idx }}</label>
+    <input id="question_{{ idx }}" name="question_{{ idx }}" type="text" required value="{{ form.get('question_' ~ idx, '') }}">
+    {% endfor %}
+
+    <h3>Publishing Bridge</h3>
+    <label for="bridge_url">Bridge URL (https://)</label>
+    <input id="bridge_url" name="bridge_url" type="text" value="{{ form.get('bridge_url', '') }}">
+
+    <label for="bridge_secret">Bridge Secret {% if mode == 'edit' %}(leave blank to keep existing){% endif %}</label>
+    <input id="bridge_secret" name="bridge_secret" type="password" value="">
+
+    <div style="margin-top:1.25rem;">
+      <button type="submit" class="btn btn-primary">{{ 'Save Changes' if mode == 'edit' else 'Create Clinic' }}</button>
+      <a href="/admin/clinics" class="btn">Cancel</a>
+    </div>
+  </form>
+</div>
+{% endblock %}

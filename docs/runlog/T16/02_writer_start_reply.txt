@@ -1,0 +1,16 @@
+Task Restatement (5 lines)
+Build a server-rendered FastAPI + Jinja2 Admin UI protected by a single admin login configured via environment variables.
+Provide clinic management pages: list clinics, create/edit clinic profiles (with encrypted bridge secrets), and pause/resume a clinic.
+Provide content management pages per clinic: monthly content plan view and posts list with status, quality scorecard, HTML preview, pre-publish editing, hold/release, and regenerate actions.
+Provide operational visibility and control: logs view (publish logs, notifications, and per-clinic AI cost) plus a "run a job now" action.
+Verify with real DB-backed tests that a clinic can be onboarded and its posts managed end-to-end through the Admin UI without touching the database.
+
+Files to Create or Change
+Modified: pyproject.toml, app/main.py, app/db/repositories.py
+Created: app/admin/__init__.py, app/admin/auth.py, app/admin/router.py, app/admin/templates/*.html, tests/test_admin.py
+
+Questions
+1. Dependencies: Are jinja2 and python-multipart approved to add to pyproject.toml?
+2. "Run a job now" semantics: enqueue/reschedule with run_at = now for the worker, or also execute synchronously?
+3. Hold / Release / Regenerate state transitions in app/db/repositories.py.
+4. Existing source files: pyproject.toml, app/main.py, app/clinic_profile.py, app/db/models.py, app/db/repositories.py.

@@ -1,0 +1,22 @@
+Here are the exact answers to your questions:
+
+1. **Dependencies:** `jinja2` and `python-multipart` are approved and already added to `pyproject.toml`. (Do NOT overwrite `pyproject.toml`.)
+2. **"Run a job now" semantics:** Enqueue a pipeline job (or reschedule an existing queued/failed job by setting `run_at = now` and `status = JobStatus.QUEUED.value`) for the worker to pick up immediately — do NOT run LLM calls synchronously inside the HTTP handler.
+3. **Hold / Release / Regenerate state transitions (`ALLOWED_POST_TRANSITIONS` in `app/db/repositories.py`):**
+   - `APPROVED -> {SCHEDULED, PREVIEW_SENT, FAILED}`
+   - `SCHEDULED -> {PREVIEW_SENT, ON_HOLD, FAILED}`
+   - `PREVIEW_SENT -> {ON_HOLD, PUBLISHING, FAILED}`
+   - `ON_HOLD -> {APPROVED, SCHEDULED, PUBLISHING}`
+   - `HELD_FOR_REVIEW -> {APPROVED, FAILED}`
+   - `FAILED -> {DRAFTING, CHECKING, APPROVED}`
+   - **Hold:** If `SCHEDULED` or `PREVIEW_SENT`, transition to `PostStatus.ON_HOLD`. If `APPROVED`, transition `APPROVED -> SCHEDULED -> ON_HOLD`.
+   - **Release:** If `ON_HOLD`, transition to `PostStatus.SCHEDULED` (and enqueue `publish_post` if needed). If `HELD_FOR_REVIEW`, transition to `PostStatus.APPROVED` (or `APPROVED -> SCHEDULED`).
+   - **Regenerate:** Save a `PostVersion` snapshot (`admin_regenerate`) if appropriate and enqueue a `draft_post` job with `run_at = now` and a unique idempotency key (so it isn't deduplicated against the original slot's `draft_post:{clinic_id}:{plan_item_id}`).
+4. **Exact existing interfaces & important constraints:**
+   - `app/main.py`: `create_app() -> FastAPI` currently mounts `/health` and instantiates `app: FastAPI = create_app()` at module import time! Therefore, `create_app()` MUST succeed even when `ADMIN_USERNAME`, `ADMIN_PASSWORD`, and `ADMIN_SESSION_SECRET` are NOT set in env (read them at request/login time; return 503/error on login if unset, so `tests/test_health.py` never breaks).
+   - `ClinicProfileCreate` (`app/clinic_profile.py`): `common_patient_questions` requires **exactly 5** non-empty strings (`min_length=5, max_length=5`), `posting_time` is `HH:MM` 24h, `bridge_url` requires `https://` when non-empty. `ClinicRepository` already has `create_with_profile`, `get_profile`, `update_profile`, `set_paused(clinic_id, paused=...)`, `get_by_id`. Add `list_all()` to `ClinicRepository` and any needed read/aggregation helpers to `app/db/repositories.py`.
+   - `Post` (`app/db/models.py`): `status` is `str` (`PostStatus`), `sections` is `list[dict[str, Any]]` (each has `h2`/`body_markdown` or `heading`/`body`), `scorecard` is `dict[str, Any]`. `PostRepository` has `list_for_clinic`, `get_by_id`, `transition_status`. `PostVersionRepository` has `create_snapshot(clinic_id, post_id=..., version=..., snapshot=..., reason=...)`, `list_for_post(clinic_id, post_id)`.
+   - `PublishLogRepository.list_for_clinic`, `NotificationRepository.list_for_clinic`, `JobRepository.list_for_clinic`, `LLMUsageRepository.list_for_clinic` all exist already!
+   - `Job.type` (not `job_type`), `Notification.type` (not `notification_type`), `JobStatus.QUEUED` (not `PENDING`).
+
+Approved. Now write the tests and the code, following the output format exactly. Every file complete, path on its own line above each code block, then the commands to run.

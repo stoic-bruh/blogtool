@@ -1,7 +1,7 @@
 # PROJECT_STATE.md
 
-**Current Milestone:** Task 15 (Scheduler) Complete *(Task 14 WhatsApp deferred until after core Admin UI)*
-**Verification Status:** All checks passing — `pytest` (98 passed, 1 skipped live `@pytest.mark.e2e` test gated by `RUN_LIVE_TESTS=1` + `OPENAI_API_KEY`), `ruff check`, `ruff format --check`, and strict `mypy` (61 source files).
+**Current Milestone:** Task 16 (Admin Pages) Complete *(Task 14 WhatsApp & Task 17 Hardening-lite remaining)*
+**Verification Status:** All checks passing — `pytest` (103 passed, 1 skipped live `@pytest.mark.e2e` test gated by `RUN_LIVE_TESTS=1` + `OPENAI_API_KEY`), `ruff check`, `ruff format --check`, and strict `mypy` (66 source files).
 
 ---
 
@@ -21,6 +21,7 @@
 - **Task 12 — Publisher Interface & cPanel Bridge:** Implemented `Publisher` protocol and HMAC-SHA256 `BridgePublisher` (`publish/publisher.py`, `publish/__init__.py`) plus standalone PHP 8.6-compatible bridge (`bridge/bridge.php`, `bridge/template.html`) with canonical request signing (`METHOD\nPATH\nTIMESTAMP\nNONCE\n` + body), 5-minute timestamp drift, nonce replay protection, `CLINIC_BRIDGE_CLINIC_ID` tenant check, out-of-docroot secret/state files, slug validation, allowlist HTML sanitization (`rel="noopener noreferrer"`), JSON-LD (`BlogPosting` + `FAQPage`), `/blog/index.html`, `/blog/sitemap.xml`, and `publish`/`update`/`unpublish`/`verify` actions.
 - **Task 13 — Publish Worker & Verification:** Implemented scheduled publish job (`publish/worker.py`, `publish/__init__.py`) with row-locked eligibility checks (`SCHEDULED`/`PREVIEW_SENT`, not held, clinic not paused), SSRF-safe & size-bounded live-page verification (`verify_live_page` following up to 5 validated redirects, HTTP 200, `<head><title>` + `<link rel="canonical">` check), `PUBLISHED` transition + confirmation queueing, and 3-attempt custom retry schedule (`5m`, `30m`, `2h`) culminating in `FAILED` + failure alert.
 - **Task 15 — Scheduler:** Implemented timezone-aware monthly slot calculation (`scheduling/slots.py`, defaulting to `Asia/Kolkata`) and chained pipeline workers (`scheduling/worker.py`, `scheduling/__init__.py`): `plan_month` -> `draft_post` (72h lead time) -> `verify_post` -> `SCHEDULED` + `send_post_preview` (24h lead time) + `publish_post` (or `HELD_FOR_REVIEW` + `send_admin_alert` on gate failure), plus automatic next-month `plan_month` enqueueing and paused-clinic skipping, verified by a simulated-clock full-month test (`tests/test_scheduler.py`).
+- **Task 16 — Admin Pages:** Implemented server-rendered FastAPI + Jinja2 Admin UI (`app/admin/`, `app/main.py`) with env-configured login (`ADMIN_USERNAME`, `ADMIN_PASSWORD`, `ADMIN_SESSION_SECRET`), HMAC-signed HttpOnly session cookies, CSRF protection, clinic onboarding/editing/pause-resume, monthly plan view, post list & detail (scorecard, preview, pre-publish edit with `admin_edit` version snapshot, hold/release, regenerate), logs/notifications/per-clinic AI cost view, and `run-now` job scheduling (`tests/test_admin.py`).
 
 ---
 
@@ -38,6 +39,12 @@
 ├── app/
 │   ├── clinic_profile.py
 │   ├── main.py
+│   ├── admin/
+│   │   ├── __init__.py
+│   │   ├── auth.py
+│   │   ├── queries.py
+│   │   ├── router.py
+│   │   └── templates/
 │   └── db/
 │       ├── __init__.py
 │       ├── models.py
@@ -85,6 +92,7 @@
 │   ├── ingest.py
 │   └── retriever.py
 ├── tests/
+│   ├── test_admin.py           # 5 tests (Task 16)
 │   ├── test_clinic_profile.py  # 7 tests (Task 5)
 │   ├── test_dataforseo.py      # 5 tests (Task 7)
 │   ├── test_drafting.py        # 5 tests + 1 gated e2e live test (Task 9)
@@ -97,7 +105,7 @@
 │   ├── test_scheduler.py       # 8 tests (Task 15)
 │   ├── test_sources.py         # 13 tests (Task 6)
 │   ├── test_verify.py          # 7 tests (Task 10)
-│   └── ...                     # 14 tests (Tasks 1–3; 99 tests total)
+│   └── ...                     # 14 tests (Tasks 1–3; 104 tests total)
 ├── verify/
 │   ├── __init__.py
 │   ├── prompts.py
@@ -114,7 +122,7 @@
 
 ## Dependencies
 
-- Runtime (`pyproject.toml`, `uv.lock`): `alembic`, `fastapi`, `pgvector`, `psycopg[binary]`, `pydantic`, `sqlalchemy`, `uvicorn`, `pyyaml>=6.0.4`, `openai>=3.66.0`, `google-genai>=3.9.0` (with `cryptography>=51.0.1` installed in `.venv`).
+- Runtime (`pyproject.toml`, `uv.lock`): `alembic`, `fastapi`, `jinja2`, `pgvector`, `psycopg[binary]`, `pydantic`, `python-multipart`, `sqlalchemy`, `uvicorn`, `pyyaml>=6.0.4`, `openai>=3.66.0`, `google-genai>=3.9.0` (with `cryptography>=51.0.1` installed in `.venv`).
 - Script entrypoint (`pyproject.toml`): `[project.scripts] sources = "sources.cli:main"`, `eval = "eval.cli:main"`.
 - Dev: `httpx`, `mypy`, `pytest`, `ruff`, `types-pyyaml`.
 
@@ -123,7 +131,8 @@
 ## Public Module Interfaces & Signatures
 
 ### `app/`
-- `app/main.py`: `HealthResponse`, `health()`, `create_app()`, `app`
+- `app/main.py`: `HealthResponse`, `health()`, `create_app()`, `app` (mounts `app.admin.router`)
+- `app/admin/`: `auth.py` (HMAC-signed session cookies + CSRF + env credentials), `queries.py`, `router.py` (`/admin/login`, `/admin/logout`, `/admin/clinics*`, `/admin/logs`, `/admin/clinics/{id}/jobs/run-now`), and Jinja2 templates in `app/admin/templates/`
 - `app/clinic_profile.py`: `BRIDGE_ENCRYPTION_ENV_VAR`, `BridgeEncryptionError`, `get_fernet`, `encrypt_bridge_secret`, `decrypt_bridge_secret`, `PostingSchedule`, `ClinicProfileBase`, `ClinicProfileCreate`, `ClinicProfileUpdate`, `ClinicProfile`
 - `app/db/session.py`, `app/db/models.py`, `app/db/__init__.py`: `get_database_url`, `create_db_engine`, `create_session_factory`, `get_session`, `EMBEDDING_DIMENSIONS = 1536`, `PostStatus`, `JobStatus`, `Base`, and all 11 ORM models (`Post` includes `embedding: Vector(1536) | None`).
 - `app/db/repositories.py`: `ClinicRepository`, `SystemSourceRepository`, `SourceRepository`, `ContentPlanRepository`, `PlanItemRepository`, `PostRepository` (includes `has_embeddings`, `set_embedding`, `find_similar_posts`), `PostVersionRepository`, `JobRepository`, `SystemJobRepository`, `NotificationRepository`, `PublishLogRepository`, `LLMUsageRepository`
@@ -177,6 +186,7 @@
 - **Encryption:** `BRIDGE_ENCRYPTION_KEY`
 - **LLM & Embeddings Providers:** `OPENAI_API_KEY`, `GEMINI_API_KEY`
 - **DataForSEO:** `DATAFORSEO_LOGIN`, `DATAFORSEO_PASSWORD`
+- **Admin UI:** `ADMIN_USERNAME`, `ADMIN_PASSWORD`, `ADMIN_SESSION_SECRET`
 - **Test-Only:** `TEST_DATABASE_URL`, `CI`, `ALLOW_DB_SKIP`
 
 ---
@@ -192,11 +202,11 @@
 
 - **Calibrated pgvector Duplicate Threshold (`0.60`):** Measured cosine similarity under `FakeEmbeddingProvider` on realistic clinic near-duplicates (`0.6647`–`0.7153`) vs. distinct topics (`0.0772`–`0.0927`) and configured `duplicate_detection.similarity_threshold: 0.60` in `config/models.yaml`.
 - **Two-Stage Duplicate Enforcement:** Semantic duplicate checks run during `generate_keyword_plan` (skipping near-duplicates) and via `assert_not_duplicate_before_drafting` (raising `DuplicateTopicError`) before article drafting, always scoped by `clinic_id`.
-- **Strict Quality Gates:** All changes pass `pytest` (98 passed, 1 skipped live `@pytest.mark.e2e` test), `ruff check`, `ruff format --check`, and strict `mypy`.
+- **Strict Quality Gates:** All changes pass `pytest` (103 passed, 1 skipped live `@pytest.mark.e2e` test), `ruff check`, `ruff format --check`, and strict `mypy`.
 
 ---
 
 ## Known Issues & Unfinished Work
 
 - **Known Issue:** `scripts/migrate.ps1` sets `$ErrorActionPreference = "Stop"`, causing PowerShell to throw a `NativeCommandError` when Alembic writes `INFO` logs to `stderr`. Workaround: run `uv run alembic upgrade head` directly.
-- **Unfinished:** Admin pages (`T16`), WhatsApp preview/HOLD (`T14`), and Hardening-lite (`T17`).
+- **Unfinished:** WhatsApp preview/HOLD (`T14`) and Hardening-lite (`T17`).

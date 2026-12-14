@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% block title %}Clinics{% endblock %}
+{% block content %}
+<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:1rem;">
+  <h1 style="margin:0;">Clinics</h1>
+  <a href="/admin/clinics/new" class="btn btn-primary">+ New Clinic</a>
+</div>
+<div class="card">
+  {% if clinics %}
+  <table>
+    <thead>
+      <tr>
+        <th>Name</th>
+        <th>Niche</th>
+        <th>Status</th>
+        <th>Navigation</th>
+        <th>Actions</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for clinic in clinics %}
+      <tr>
+        <td><strong>{{ clinic.name }}</strong></td>
+        <td>{{ clinic.niche }}</td>
+        <td>
+          {% if clinic.paused %}
+          <span class="badge badge-warn">Paused</span>
+          {% else %}
+          <span class="badge badge-ok">Active</span>
+          {% endif %}
+        </td>
+        <td>
+          <a href="/admin/clinics/{{ clinic.id }}/edit">Edit</a> ·
+          <a href="/admin/clinics/{{ clinic.id }}/plans">Plans</a> ·
+          <a href="/admin/clinics/{{ clinic.id }}/posts">Posts</a> ·
+          <a href="/admin/logs?clinic_id={{ clinic.id }}">Logs</a>
+        </td>
+        <td>
+          <form class="inline-form" method="post" action="/admin/clinics/{{ clinic.id }}/pause">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="paused" value="{{ 'false' if clinic.paused else 'true' }}">
+            <button type="submit" class="btn">{{ 'Resume' if clinic.paused else 'Pause' }}</button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p>No clinics onboarded yet.</p>
+  {% endif %}
+</div>
+{% endblock %}

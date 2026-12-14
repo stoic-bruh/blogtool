@@ -1,0 +1,139 @@
+{% extends "base.html" %}
+{% block title %}Logs &amp; AI Cost{% endblock %}
+{% block content %}
+<h1>Logs, Jobs &amp; AI Cost</h1>
+
+<div class="card">
+  <h2>AI Cost per Clinic</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Clinic</th>
+        <th>Total AI Cost (USD)</th>
+        <th>Inspect</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in cost_rows %}
+      <tr>
+        <td>{{ row.clinic.name }}</td>
+        <td>${{ "%.4f"|format(row.cost_usd) }}</td>
+        <td><a href="/admin/logs?clinic_id={{ row.clinic.id }}">View Logs</a></td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+{% if selected_clinic %}
+<div class="card">
+  <h2>Run a Job Now — {{ selected_clinic.name }}</h2>
+  <form method="post" action="/admin/clinics/{{ selected_clinic.id }}/jobs/run-now">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label for="job_type">Job Type</label>
+    <select id="job_type" name="job_type">
+      {% for jt in allowed_job_types %}
+      <option value="{{ jt }}">{{ jt }}</option>
+      {% endfor %}
+    </select>
+    <label for="month">Month (optional, YYYY-MM for plan_month)</label>
+    <input id="month" name="month" type="text" placeholder="2027-01">
+    <label for="post_id">Post ID (optional, UUID for post jobs)</label>
+    <input id="post_id" name="post_id" type="text">
+    <div style="margin-top:0.75rem;">
+      <button type="submit" class="btn btn-primary">Enqueue Now</button>
+    </div>
+  </form>
+</div>
+
+<div class="card">
+  <h2>Jobs ({{ selected_clinic.name }})</h2>
+  {% if jobs %}
+  <table>
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Status</th>
+        <th>Run At</th>
+        <th>Action</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for job in jobs %}
+      <tr>
+        <td>{{ job.type }}</td>
+        <td><span class="badge">{{ job.status }}</span></td>
+        <td>{{ job.run_at }}</td>
+        <td>
+          <form class="inline-form" method="post" action="/admin/clinics/{{ selected_clinic.id }}/jobs/run-now">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="job_id" value="{{ job.id }}">
+            <button type="submit" class="btn">Run Now</button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p>No jobs recorded for this clinic.</p>
+  {% endif %}
+</div>
+
+<div class="card">
+  <h2>Publish Logs ({{ selected_clinic.name }})</h2>
+  {% if publish_logs %}
+  <table>
+    <thead>
+      <tr>
+        <th>Action</th>
+        <th>Result</th>
+        <th>Detail</th>
+        <th>Created At</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for log in publish_logs %}
+      <tr>
+        <td>{{ log.action }}</td>
+        <td>{{ log.result }}</td>
+        <td>{{ log.detail }}</td>
+        <td>{{ log.created_at }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p>No publish logs recorded.</p>
+  {% endif %}
+</div>
+
+<div class="card">
+  <h2>Notifications ({{ selected_clinic.name }})</h2>
+  {% if notifications %}
+  <table>
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Status</th>
+        <th>Provider Message ID</th>
+        <th>Created At</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for n in notifications %}
+      <tr>
+        <td>{{ n.type }}</td>
+        <td>{{ n.status }}</td>
+        <td>{{ n.provider_message_id or '—' }}</td>
+        <td>{{ n.created_at }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p>No notifications recorded.</p>
+  {% endif %}
+</div>
+{% endif %}
+{% endblock %}

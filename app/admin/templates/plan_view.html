@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+{% block title %}Plans — {{ clinic.name }}{% endblock %}
+{% block content %}
+<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:1rem;">
+  <h1 style="margin:0;">Content Plans: {{ clinic.name }}</h1>
+  <form class="inline-form" method="post" action="/admin/clinics/{{ clinic.id }}/jobs/run-now">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="job_type" value="plan_month">
+    <button type="submit" class="btn btn-primary">Enqueue plan_month Now</button>
+  </form>
+</div>
+
+{% if plans %}
+  {% for plan in plans %}
+  <div class="card">
+    <h2>Month: {{ plan.month }} <span class="badge">{{ plan.status }}</span></h2>
+    {% set plan_items = items_by_plan.get(plan.id, []) %}
+    {% if plan_items %}
+    <table>
+      <thead>
+        <tr>
+          <th>Topic</th>
+          <th>Primary Keyword</th>
+          <th>Status</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for item in plan_items %}
+        <tr>
+          <td>{{ item.topic }}</td>
+          <td>{{ item.primary_keyword }}</td>
+          <td><span class="badge">{{ item.status }}</span></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <p>No plan items yet.</p>
+    {% endif %}
+  </div>
+  {% endfor %}
+{% else %}
+<div class="card"><p>No content plans for this clinic yet.</p></div>
+{% endif %}
+{% endblock %}

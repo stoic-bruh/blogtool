@@ -1,33 +1,29 @@
-"""FastAPI application entrypoint."""
+from __future__ import annotations
 
 from fastapi import FastAPI
 from pydantic import BaseModel
 
+from app.admin import router as admin_router
+
 
 class HealthResponse(BaseModel):
-    """Response schema for the health check endpoint."""
-
-    status: str
+    status: str = "ok"
 
 
 def health() -> HealthResponse:
-    """Return service health status."""
     return HealthResponse(status="ok")
 
 
 def create_app() -> FastAPI:
-    """Construct and configure the FastAPI application."""
-    application = FastAPI(
-        title="Clinic Autonomous Blog Service",
-        version="0.1.0",
-    )
+    application = FastAPI(title="Clinic Blog Service")
     application.add_api_route(
         "/health",
         health,
         methods=["GET"],
         response_model=HealthResponse,
-        tags=["system"],
+        tags=["health"],
     )
+    application.include_router(admin_router)
     return application
 
 

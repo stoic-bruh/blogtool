@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}Clinic Blog Admin{% endblock %}</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; margin: 0; color: #1f2937; background: #f9fafb; }
+    header { background: #111827; color: #fff; padding: 0.75rem 1.5rem; display: flex; align-items: center; justify-content: space-between; }
+    header nav a { color: #e5e7eb; text-decoration: none; margin-right: 1rem; font-weight: 500; }
+    header nav a:hover { color: #fff; }
+    main { max-width: 1100px; margin: 1.5rem auto; padding: 0 1rem; }
+    .card { background: #fff; border: 1px solid #e5e7eb; border-radius: 6px; padding: 1.25rem; margin-bottom: 1.25rem; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.92rem; }
+    th, td { text-align: left; padding: 0.6rem 0.75rem; border-bottom: 1px solid #e5e7eb; vertical-align: top; }
+    th { background: #f3f4f6; font-weight: 600; }
+    .btn { display: inline-block; padding: 0.4rem 0.75rem; border-radius: 4px; border: 1px solid #d1d5db; background: #fff; color: #111827; text-decoration: none; cursor: pointer; font-size: 0.875rem; }
+    .btn-primary { background: #2563eb; border-color: #2563eb; color: #fff; }
+    .btn-danger { background: #dc2626; border-color: #dc2626; color: #fff; }
+    .badge { display: inline-block; padding: 0.15rem 0.5rem; border-radius: 999px; font-size: 0.78rem; font-weight: 600; background: #e5e7eb; }
+    .badge-ok { background: #dcfce7; color: #166534; }
+    .badge-warn { background: #fef3c7; color: #92400e; }
+    .error { background: #fee2e2; color: #991b1b; padding: 0.75rem; border-radius: 4px; margin-bottom: 1rem; }
+    label { display: block; font-weight: 600; margin-top: 0.75rem; margin-bottom: 0.25rem; font-size: 0.9rem; }
+    input[type="text"], input[type="password"], input[type="number"], textarea, select { width: 100%; max-width: 560px; padding: 0.45rem 0.6rem; border: 1px solid #d1d5db; border-radius: 4px; box-sizing: border-box; }
+    .inline-form { display: inline; }
+  </style>
+</head>
+<body>
+  <header>
+    <nav>
+      <a href="/admin/clinics">Clinics</a>
+      <a href="/admin/logs">Logs &amp; AI Cost</a>
+    </nav>
+    {% if admin %}
+    <form class="inline-form" method="post" action="/admin/logout">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <span style="margin-right:0.75rem;font-size:0.85rem;">{{ admin }}</span>
+      <button type="submit" class="btn">Logout</button>
+    </form>
+    {% endif %}
+  </header>
+  <main>
+    {% block content %}{% endblock %}
+  </main>
+</body>
+</html>
