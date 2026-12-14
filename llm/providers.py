@@ -40,6 +40,7 @@ class TaskModelConfig:
     max_tokens: int
     input_cost_per_1m: str
     output_cost_per_1m: str
+    api_key_env: str | None = None
 
 
 @dataclass(frozen=True)
@@ -78,10 +79,16 @@ def _extract_system_and_contents(
 
 
 class OpenAIProvider:
-    def __init__(self, api_key: str | None = None) -> None:
-        resolved_key = api_key or os.environ.get("OPENAI_API_KEY")
+    def __init__(
+        self,
+        api_key: str | None = None,
+        *,
+        api_key_env: str | None = None,
+    ) -> None:
+        env_var = (api_key_env or "OPENAI_API_KEY").strip() or "OPENAI_API_KEY"
+        resolved_key = api_key or os.environ.get(env_var)
         if not resolved_key:
-            raise LLMConfigurationError("OPENAI_API_KEY is not set.")
+            raise LLMConfigurationError(f"{env_var} is not set.")
         self._client = openai.OpenAI(api_key=resolved_key)
 
     def generate(
@@ -151,10 +158,16 @@ class OpenAIProvider:
 
 
 class GeminiProvider:
-    def __init__(self, api_key: str | None = None) -> None:
-        resolved_key = api_key or os.environ.get("GEMINI_API_KEY")
+    def __init__(
+        self,
+        api_key: str | None = None,
+        *,
+        api_key_env: str | None = None,
+    ) -> None:
+        env_var = (api_key_env or "GEMINI_API_KEY").strip() or "GEMINI_API_KEY"
+        resolved_key = api_key or os.environ.get(env_var)
         if not resolved_key:
-            raise LLMConfigurationError("GEMINI_API_KEY is not set.")
+            raise LLMConfigurationError(f"{env_var} is not set.")
         self._client = genai.Client(api_key=resolved_key)
 
     def generate(
@@ -241,6 +254,7 @@ class FakeLLMProvider:
                 "provider": config.provider,
                 "model": config.model,
                 "max_tokens": config.max_tokens,
+                "api_key_env": config.api_key_env,
                 "messages": [dict(m) for m in messages],
                 "schema": schema,
             }

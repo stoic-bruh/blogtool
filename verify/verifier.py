@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import uuid
 from collections.abc import Callable, Sequence
@@ -14,7 +15,7 @@ from sqlalchemy.orm import Session
 from app.db.models import PostStatus
 from app.db.repositories import ClinicRepository, PostRepository, PostVersionRepository
 from llm.client import call as llm_call
-from llm.client import load_models_config
+from llm.client import load_models_config, resolve_models_config_path
 from llm.providers import LLMProvider
 from sources.retriever import RetrievedChunk
 from verify.prompts import (
@@ -42,6 +43,7 @@ from verify.schemas import (
 )
 
 LLMCallerFn = Callable[..., Any]
+ALLOW_SAME_FAMILY_VERIFIER_ENV = "ALLOW_SAME_FAMILY_VERIFIER"
 
 
 class VerificationError(Exception):
@@ -87,12 +89,23 @@ def _model_family(provider: str, model: str) -> str:
     return f"{p}:{m}"
 
 
+def _is_same_family_verifier_allowed(config_path: Path | None = None) -> bool:
+    env_flag = os.environ.get(ALLOW_SAME_FAMILY_VERIFIER_ENV, "").strip().lower()
+    if env_flag in {"1", "true", "yes"}:
+        return True
+    qg_config = load_quality_gate_config(config_path)
+    return qg_config.get("require_cross_family", True) is False
+
+
 def assert_cross_family_models(
     *,
     config_path: Path | None = None,
     draft_provider: LLMProvider | None = None,
     fact_provider: LLMProvider | None = None,
 ) -> None:
+    if _is_same_family_verifier_allowed(config_path):
+        return
+
     loaded = load_models_config(config_path)
     draft_cfg = loaded.tasks["article_drafting"]
     fact_cfg = loaded.tasks["fact_checking"]
@@ -112,7 +125,7 @@ def assert_cross_family_models(
 
 
 def _load_yaml_config(config_path: Path | None = None) -> dict[str, Any]:
-    resolved_path = config_path or Path("config/models.yaml")
+    resolved_path = resolve_models_config_path(config_path)
     if not resolved_path.exists():
         return {}
     with resolved_path.open("r", encoding="utf-8") as handle:
@@ -122,6 +135,7 @@ def _load_yaml_config(config_path: Path | None = None) -> dict[str, Any]:
 
 def load_quality_gate_config(config_path: Path | None = None) -> dict[str, Any]:
     defaults: dict[str, Any] = {
+        "require_cross_family": True,
         "support_rate_threshold": 0.95,
         "min_words": 150,
         "max_words": 2500,

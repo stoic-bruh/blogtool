@@ -342,6 +342,112 @@ class HttpDataForSEOClient:
         return results
 
 
+class ClinicSeedDataForSEOClient:
+    """Free local fallback client deriving keyword ideas from clinic profile metadata."""
+
+    def __init__(
+        self,
+        *,
+        niche: str = "",
+        city: str = "",
+        services: Sequence[str] = (),
+        common_patient_questions: Sequence[str] = (),
+    ) -> None:
+        self._niche = niche.strip()
+        self._city = city.strip()
+        self._services = [s.strip() for s in services if s.strip()]
+        self._questions = [q.strip() for q in common_patient_questions if q.strip()]
+
+    def fetch_keyword_ideas(
+        self,
+        keywords: Sequence[str],
+        *,
+        location_name: str,
+        language_name: str = "English",
+        limit: int = 50,
+        location_code: int | None = None,
+    ) -> list[KeywordIdea]:
+        cleaned_keywords = [kw.strip() for kw in keywords if kw.strip()]
+        if not cleaned_keywords and not self._services and not self._niche and not self._questions:
+            raise ValueError("keywords must contain at least one non-empty keyword.")
+
+        city = self._city or location_name.strip()
+        candidates: list[tuple[str, str]] = []
+        seen: set[str] = set()
+
+        def _add(term: str, intent: str) -> None:
+            cleaned = " ".join(term.strip().split())
+            key = cleaned.lower()
+            if cleaned and key not in seen:
+                seen.add(key)
+                candidates.append((cleaned, intent))
+
+        for question in self._questions:
+            _add(question.rstrip("?"), "informational")
+
+        for service in self._services:
+            _add(service, "commercial")
+            if city:
+                _add(f"{service} in {city}", "local")
+            _add(f"{service} benefits and recovery", "informational")
+
+        if self._niche:
+            _add(self._niche, "informational")
+            if city:
+                _add(f"{self._niche} clinic in {city}", "local")
+
+        for kw in cleaned_keywords:
+            _add(kw, "informational")
+
+        ideas: list[KeywordIdea] = []
+        for idx, (term, intent) in enumerate(candidates[:limit]):
+            volume = max(100, 1000 - idx * 40)
+            ideas.append(
+                KeywordIdea(
+                    keyword=term,
+                    search_volume=volume,
+                    cpc=None,
+                    competition=None,
+                    keyword_difficulty=None,
+                    main_intent=intent,
+                )
+            )
+        return ideas
+
+    def fetch_serp_results(
+        self,
+        keyword: str,
+        *,
+        location_name: str,
+        language_code: str = "en",
+        depth: int = 10,
+        location_code: int | None = None,
+    ) -> list[SerpResult]:
+        if not keyword.strip():
+            raise ValueError("keyword must be non-empty.")
+        return []
+
+
+def build_dataforseo_client(
+    *,
+    niche: str = "",
+    city: str = "",
+    services: Sequence[str] = (),
+    common_patient_questions: Sequence[str] = (),
+) -> DataForSEOClient:
+    """Return HttpDataForSEOClient when credentials are set, else free clinic-seed fallback."""
+    login = os.environ.get("DATAFORSEO_LOGIN", "").strip()
+    password = os.environ.get("DATAFORSEO_PASSWORD", "").strip()
+    if login and password:
+        return HttpDataForSEOClient(login=login, password=password)
+    return ClinicSeedDataForSEOClient(
+        niche=niche,
+        city=city,
+        services=services,
+        common_patient_questions=common_patient_questions,
+    )
+
+
 class FakeDataForSEOClient:
     """Deterministic offline DataForSEO client for tests."""
 

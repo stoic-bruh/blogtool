@@ -29,6 +29,7 @@ duplicate_detection:
   similarity_threshold: 0.60
 
 quality_gate:
+  require_cross_family: true
   support_rate_threshold: 0.95
   min_words: 150
   max_words: 2500
@@ -38,3 +39,4 @@ quality_gate:
     - "100% guaranteed cure"
     - "no side effects"
     - "replaces medical advice"
+

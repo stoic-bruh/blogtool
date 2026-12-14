@@ -30,12 +30,35 @@ An autonomous, multi-tenant blog service for health clinics. It plans monthly to
    - Health check: `GET /health`
    - Admin UI: `GET /admin/login`
 
+## Free Gemini-Only Mode vs. Paid Mode
+
+All paid providers (OpenAI LLM, OpenAI Embeddings, DataForSEO) remain intact and are active by default via `config/models.yaml`.
+
+### Running in 100% Free Gemini-Only Mode
+
+Set `MODEL_CONFIG_PATH` to `config/models.free.yaml` and provide only `GEMINI_API_KEY` (leave `OPENAI_API_KEY`, `DATAFORSEO_LOGIN`, and `DATAFORSEO_PASSWORD` unset):
+
+```powershell
+$env:MODEL_CONFIG_PATH = "config/models.free.yaml"
+$env:GEMINI_API_KEY = "your-gemini-api-key"
+```
+
+- **LLM & Fact-Checking:** Uses `gemini-2.5-flash` / `gemini-2.5-flash-lite` with `quality_gate.require_cross_family: false` (you can also override cross-family enforcement with `ALLOW_SAME_FAMILY_VERIFIER=1`).
+- **Separate Keys per Task (Optional):** Any task in `models.yaml` / `models.free.yaml` can specify `api_key_env: MY_CUSTOM_GEMINI_KEY` to spread free-tier quota across multiple keys.
+- **Embeddings:** Uses `gemini-embedding-001` with `outputDimensionality: 1536`, matching Postgres `Vector(1536)` with no migration changes.
+- **Topic Planning:** When `DATAFORSEO_LOGIN` / `DATAFORSEO_PASSWORD` are unset, `build_dataforseo_client` automatically falls back to `ClinicSeedDataForSEOClient`, generating keyword ideas from each clinic's niche, city, services, and common patient questions.
+
+### Switching Back to Paid Mode
+
+Unset `MODEL_CONFIG_PATH` (or point it to `config/models.yaml`) and set `OPENAI_API_KEY`, `GEMINI_API_KEY`, `DATAFORSEO_LOGIN`, and `DATAFORSEO_PASSWORD`.
+
 ## Environment Variables
 
 | Category | Variables |
 | --- | --- |
 | App / DB | `DATABASE_URL`, `APP_ENV`, `APP_HOST`, `APP_PORT`, `LOG_LEVEL` |
 | Encryption | `BRIDGE_ENCRYPTION_KEY` (Fernet key) |
+| Model Config | `MODEL_CONFIG_PATH` (default `config/models.yaml`), `ALLOW_SAME_FAMILY_VERIFIER` (default unset/`0`) |
 | LLM / Search | `OPENAI_API_KEY`, `GEMINI_API_KEY`, `DATAFORSEO_LOGIN`, `DATAFORSEO_PASSWORD` |
 | Admin UI | `ADMIN_USERNAME`, `ADMIN_PASSWORD`, `ADMIN_SESSION_SECRET` |
 | WhatsApp | `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_VERIFY_TOKEN`, `WHATSAPP_APP_SECRET`, `PREVIEW_SIGNING_SECRET`, `APP_BASE_URL`, `ADMIN_WHATSAPP_PHONE` |

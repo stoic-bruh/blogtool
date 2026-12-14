@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 import uuid
 from collections.abc import Mapping, Sequence
@@ -30,6 +31,7 @@ from llm.providers import (
     TransientLLMError,
 )
 
+MODEL_CONFIG_PATH_ENV = "MODEL_CONFIG_PATH"
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent.parent / "config" / "models.yaml"
 ONE_MILLION = Decimal("1000000")
 MAX_RETRIES = 2
@@ -42,8 +44,17 @@ class LoadedModelsConfig:
     tasks: dict[str, TaskModelConfig]
 
 
+def resolve_models_config_path(config_path: Path | None = None) -> Path:
+    if config_path is not None:
+        return config_path
+    env_path = os.environ.get(MODEL_CONFIG_PATH_ENV, "").strip()
+    if env_path:
+        return Path(env_path)
+    return DEFAULT_CONFIG_PATH
+
+
 def load_models_config(config_path: Path | None = None) -> LoadedModelsConfig:
-    target_path = config_path or DEFAULT_CONFIG_PATH
+    target_path = resolve_models_config_path(config_path)
     if not target_path.exists():
         raise LLMConfigurationError(f"Model configuration file not found: {target_path}")
 
@@ -80,6 +91,12 @@ def load_models_config(config_path: Path | None = None) -> LoadedModelsConfig:
             raise LLMConfigurationError(f"Task '{task_name}' max_tokens must be positive.")
         input_cost = str(entry.get("input_cost_per_1m", "0"))
         output_cost = str(entry.get("output_cost_per_1m", "0"))
+        raw_api_key_env = entry.get("api_key_env")
+        api_key_env = (
+            str(raw_api_key_env).strip()
+            if isinstance(raw_api_key_env, str) and raw_api_key_env.strip()
+            else None
+        )
         tasks[str(task_name)] = TaskModelConfig(
             task=str(task_name),
             provider=provider,
@@ -87,6 +104,7 @@ def load_models_config(config_path: Path | None = None) -> LoadedModelsConfig:
             max_tokens=max_tokens,
             input_cost_per_1m=input_cost,
             output_cost_per_1m=output_cost,
+            api_key_env=api_key_env,
         )
 
     return LoadedModelsConfig(
@@ -143,11 +161,15 @@ def _enforce_spend_cap(
         )
 
 
-def _build_provider(provider_name: str) -> LLMProvider:
+def _build_provider(
+    provider_name: str,
+    *,
+    api_key_env: str | None = None,
+) -> LLMProvider:
     if provider_name == "openai":
-        return OpenAIProvider()
+        return OpenAIProvider(api_key_env=api_key_env)
     if provider_name == "gemini":
-        return GeminiProvider()
+        return GeminiProvider(api_key_env=api_key_env)
     if provider_name == "fake":
         return FakeLLMProvider()
     raise LLMConfigurationError(f"Unsupported LLM provider: {provider_name}")
@@ -294,7 +316,10 @@ def call[TModel: BaseModel](
 
     _enforce_spend_cap(session, clinic_id, loaded_config.default_monthly_spend_cap_usd)
 
-    provider = provider_override or _build_provider(task_config.provider)
+    provider = provider_override or _build_provider(
+        task_config.provider,
+        api_key_env=task_config.api_key_env,
+    )
     response = _call_with_retries(provider, task_config, messages, schema)
     _validate_output_tokens(response, task_config.max_tokens)
 

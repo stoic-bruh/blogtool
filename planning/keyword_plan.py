@@ -18,7 +18,12 @@ from app.db.repositories import (
     PlanItemRepository,
     PostRepository,
 )
-from planning.dataforseo import DataForSEOClient, KeywordIdea, SerpResult
+from planning.dataforseo import (
+    DataForSEOClient,
+    KeywordIdea,
+    SerpResult,
+    build_dataforseo_client,
+)
 from planning.duplicates import find_duplicate_posts
 from sources.embeddings import EmbeddingProvider
 
@@ -285,7 +290,7 @@ def generate_keyword_plan(
     clinic_id: UUID,
     *,
     month: str,
-    dataforseo_client: DataForSEOClient,
+    dataforseo_client: DataForSEOClient | None = None,
     target_count: int = 8,
     serp_top_n: int = 10,
     keyword_idea_limit: int = 50,
@@ -317,8 +322,15 @@ def generate_keyword_plan(
         raise ValueError("Clinic profile must define at least one location.")
 
     primary_location = locations[0]
+    resolved_client = dataforseo_client or build_dataforseo_client(
+        niche=profile.specialty,
+        city=primary_location,
+        services=services,
+        common_patient_questions=profile.common_patient_questions,
+    )
+
     seed_keywords = _build_seed_keywords(services, locations)
-    raw_ideas = dataforseo_client.fetch_keyword_ideas(
+    raw_ideas = resolved_client.fetch_keyword_ideas(
         seed_keywords,
         location_name=primary_location,
         limit=keyword_idea_limit,
@@ -327,7 +339,7 @@ def generate_keyword_plan(
 
     serp_by_keyword: dict[str, list[SerpResult]] = {}
     for idea in sorted_ideas[:serp_top_n]:
-        serp_by_keyword[idea.keyword] = dataforseo_client.fetch_serp_results(
+        serp_by_keyword[idea.keyword] = resolved_client.fetch_serp_results(
             idea.keyword,
             location_name=primary_location,
             depth=10,
