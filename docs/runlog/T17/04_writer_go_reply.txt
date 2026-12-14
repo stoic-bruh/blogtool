@@ -1,0 +1,1636 @@
+<USER_REQUEST>
+app/logging_config.py
+
+```python
+from __future__ import annotations
+
+import json
+import logging
+import os
+import sys
+from datetime import UTC, datetime
+from typing import Any
+
+_STANDARD_LOG_ATTRS: frozenset[str] = frozenset(
+    {
+        "args",
+        "asctime",
+        "created",
+        "exc_info",
+        "exc_text",
+        "filename",
+        "funcName",
+        "levelname",
+        "levelno",
+        "lineno",
+        "module",
+        "msecs",
+        "message",
+        "msg",
+        "name",
+        "pathname",
+        "process",
+        "processName",
+        "relativeCreated",
+        "stack_info",
+        "thread",
+        "threadName",
+        "taskName",
+    }
+)
+
+
+class JsonLogFormatter(logging.Formatter):
+    """Formats log records as single-line JSON objects for structured log ingestion."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        payload: dict[str, Any] = {
+            "timestamp": datetime.fromtimestamp(record.created, tz=UTC).isoformat(),
+            "level": record.levelname,
+            "logger": record.name,
+            "message": record.getMessage(),
+        }
+
+        for key, value in record.__dict__.items():
+            if key not in _STANDARD_LOG_ATTRS and not key.startswith("_"):
+                payload[key] = value
+
+        if record.exc_info:
+            payload["exception"] = self.formatException(record.exc_info)
+
+        return json.dumps(payload, default=str, ensure_ascii=False)
+
+
+def configure_logging(level: str | None = None) -> logging.Logger:
+    """Configure root logging with JSON output to stdout."""
+    resolved_level = (level or os.getenv("LOG_LEVEL", "INFO")).upper()
+    numeric_level = getattr(logging, resolved_level, logging.INFO)
+
+    root = logging.getLogger()
+    root.setLevel(numeric_level)
+
+    for handler in list(root.handlers):
+        root.removeHandler(handler)
+
+    stream_handler = logging.StreamHandler(sys.stdout)
+    stream_handler.setLevel(numeric_level)
+    stream_handler.setFormatter(JsonLogFormatter())
+    root.addHandler(stream_handler)
+
+    return root
+
+```
+
+app/rate_limit.py
+
+```python
+from __future__ import annotations
+
+import math
+import os
+import threading
+import time
+from collections import defaultdict, deque
+from collections.abc import Callable
+
+from fastapi import HTTPException, Request
+
+DEFAULT_WEBHOOK_RATE_LIMIT_PER_MIN = 60
+DEFAULT_PREVIEW_RATE_LIMIT_PER_MIN = 30
+DEFAULT_WINDOW_SECONDS = 60.0
+
+
+class SlidingWindowRateLimiter:
+    """Thread-safe in-memory sliding-window rate limiter keyed by client IP."""
+
+    def __init__(
+        self,
+        *,
+        max_requests: int,
+        window_seconds: float = DEFAULT_WINDOW_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if max_requests < 1:
+            raise ValueError("max_requests must be at least 1")
+        if window_seconds <= 0:
+            raise ValueError("window_seconds must be positive")
+        self._max_requests = max_requests
+        self._window_seconds = window_seconds
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._buckets: dict[str, deque[float]] = defaultdict(deque)
+
+    def check(self, key: str) -> tuple[bool, int]:
+        """Record a request for key. Returns (allowed, retry_after_seconds)."""
+        now = self._clock()
+        cutoff = now - self._window_seconds
+        with self._lock:
+            bucket = self._buckets[key]
+            while bucket and bucket[0] <= cutoff:
+                bucket.popleft()
+
+            if len(bucket) >= self._max_requests:
+                oldest = bucket[0]
+                retry_after = max(1, math.ceil(self._window_seconds - (now - oldest)))
+                return False, retry_after
+
+            bucket.append(now)
+            return True, 0
+
+    def reset(self) -> None:
+        with self._lock:
+            self._buckets.clear()
+
+
+def _parse_positive_int_env(env_var: str, default: int) -> int:
+    raw = os.getenv(env_var)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def _extract_client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        first_ip = forwarded.split(",")[0].strip()
+        if first_ip:
+            return first_ip
+    if request.client is not None and request.client.host:
+        return request.client.host
+    return "unknown"
+
+
+_webhook_limiter = SlidingWindowRateLimiter(
+    max_requests=_parse_positive_int_env(
+        "WEBHOOK_RATE_LIMIT_PER_MIN", DEFAULT_WEBHOOK_RATE_LIMIT_PER_MIN
+    )
+)
+_preview_limiter = SlidingWindowRateLimiter(
+    max_requests=_parse_positive_int_env(
+        "PREVIEW_RATE_LIMIT_PER_MIN", DEFAULT_PREVIEW_RATE_LIMIT_PER_MIN
+    )
+)
+
+
+def reset_rate_limiters(
+    *,
+    webhook_max_requests: int | None = None,
+    preview_max_requests: int | None = None,
+) -> None:
+    """Reset in-memory rate limiters (and optionally reconfigure limits for tests)."""
+    global _webhook_limiter, _preview_limiter
+    if webhook_max_requests is not None:
+        _webhook_limiter = SlidingWindowRateLimiter(max_requests=webhook_max_requests)
+    else:
+        _webhook_limiter.reset()
+
+    if preview_max_requests is not None:
+        _preview_limiter = SlidingWindowRateLimiter(max_requests=preview_max_requests)
+    else:
+        _preview_limiter.reset()
+
+
+def enforce_webhook_rate_limit(request: Request) -> None:
+    allowed, retry_after = _webhook_limiter.check(_extract_client_ip(request))
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail="Rate limit exceeded for webhook endpoint",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+
+def enforce_preview_rate_limit(request: Request) -> None:
+    allowed, retry_after = _preview_limiter.check(_extract_client_ip(request))
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail="Rate limit exceeded for preview endpoint",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+```
+
+app/alerts.py
+
+```python
+from __future__ import annotations
+
+import logging
+import os
+from collections.abc import Callable
+
+from whatsapp.client import (
+    WhatsAppAPIError,
+    WhatsAppClient,
+    WhatsAppConfigError,
+    build_whatsapp_client_from_env,
+)
+from workers.runner import JobExecutionResult
+
+logger = logging.getLogger(__name__)
+
+
+def send_admin_error_alert(
+    *,
+    title: str,
+    reason: str,
+    flags: list[str] | None = None,
+    client: WhatsAppClient | None = None,
+) -> bool:
+    """Send a best-effort WhatsApp alert to ADMIN_WHATSAPP_PHONE on critical errors."""
+    admin_phone = os.getenv("ADMIN_WHATSAPP_PHONE", "").strip()
+    if not admin_phone:
+        return False
+
+    try:
+        wa_client = client if client is not None else build_whatsapp_client_from_env()
+        wa_client.send_admin_alert(
+            to=admin_phone,
+            title=title[:120],
+            reason=reason[:300],
+            flags=flags or [],
+        )
+        return True
+    except (WhatsAppAPIError, WhatsAppConfigError, ValueError):
+        logger.exception("Failed to send admin WhatsApp error alert for title=%s", title)
+        return False
+
+
+def build_job_terminal_failure_alerter(
+    *,
+    client: WhatsAppClient | None = None,
+) -> Callable[[JobExecutionResult], None]:
+    """Create a JobRunner on_terminal_failure callback that alerts the admin."""
+
+    def _on_terminal_failure(result: JobExecutionResult) -> None:
+        flags = [
+            f"job_id={result.job_id}",
+            f"attempts={result.attempts}",
+        ]
+        if result.clinic_id is not None:
+            flags.append(f"clinic_id={result.clinic_id}")
+        send_admin_error_alert(
+            title=f"Job failed: {result.job_type}",
+            reason=result.last_error or "Unknown terminal job failure",
+            flags=flags,
+            client=client,
+        )
+
+    return _on_terminal_failure
+
+```
+
+app/main.py
+
+```python
+from __future__ import annotations
+
+import logging
+
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel
+
+from app.admin.router import router as admin_router
+from app.alerts import send_admin_error_alert
+from app.logging_config import configure_logging
+from whatsapp.webhook import router as whatsapp_router
+
+logger = logging.getLogger(__name__)
+
+
+class HealthResponse(BaseModel):
+    status: str = "ok"
+
+
+def health() -> HealthResponse:
+    return HealthResponse(status="ok")
+
+
+async def _unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    logger.exception(
+        "Unhandled application error on %s %s",
+        request.method,
+        request.url.path,
+        extra={"method": request.method, "path": request.url.path},
+    )
+    wa_client = getattr(request.app.state, "whatsapp_client", None)
+    send_admin_error_alert(
+        title=f"Unhandled error: {request.method} {request.url.path}",
+        reason=f"{type(exc).__name__}: {exc}",
+        flags=["unhandled_http_exception"],
+        client=wa_client,
+    )
+    return JSONResponse(status_code=500, content={"detail": "Internal server error"})
+
+
+def create_app() -> FastAPI:
+    configure_logging()
+    application = FastAPI(title="Autonomous Clinic Blog Service")
+    application.add_exception_handler(Exception, _unhandled_exception_handler)
+    application.add_api_route("/health", health, methods=["GET"], response_model=HealthResponse)
+    application.include_router(admin_router)
+    application.include_router(whatsapp_router)
+    return application
+
+
+app = create_app()
+
+```
+
+whatsapp/webhook.py
+
+```python
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import logging
+import os
+import re
+import time
+import uuid
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Annotated, Any
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse, PlainTextResponse
+from fastapi.templating import Jinja2Templates
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.admin.router import get_db_session
+from app.db.models import Clinic, Post, PostStatus
+from app.db.repositories import NotificationRepository, PostRepository
+from app.rate_limit import enforce_preview_rate_limit, enforce_webhook_rate_limit
+from whatsapp.client import WhatsAppAPIError, WhatsAppClient, build_whatsapp_client_from_env
+from whatsapp.preview import (
+    PreviewTokenError,
+    PreviewTokenExpiredError,
+    verify_preview_token,
+)
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(tags=["whatsapp"])
+
+_templates = Jinja2Templates(directory=str(Path("templates")))
+
+PREVIEW_CSP_HEADER = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"
+MAX_WEBHOOK_AGE_SECONDS = 300
+MAX_WEBHOOK_FUTURE_SECONDS = 60
+
+
+def compute_webhook_signature(app_secret: str, raw_body: bytes) -> str:
+    digest = hmac.new(
+        app_secret.encode("utf-8"),
+        raw_body,
+        hashlib.sha256,
+    ).hexdigest()
+    return f"sha256={digest}"
+
+
+def verify_webhook_signature(
+    app_secret: str,
+    raw_body: bytes,
+    signature_header: str | None,
+) -> bool:
+    if not app_secret or not signature_header:
+        return False
+    expected = compute_webhook_signature(app_secret, raw_body)
+    return hmac.compare_digest(signature_header, expected)
+
+
+def parse_hold_payload(payload: str) -> tuple[uuid.UUID, uuid.UUID] | None:
+    parts = payload.strip().split(":")
+    if len(parts) != 3 or parts[0] != "HOLD":
+        return None
+    try:
+        return uuid.UUID(parts[1]), uuid.UUID(parts[2])
+    except ValueError:
+        return None
+
+
+def _normalize_digits(phone: str | None) -> str:
+    if not phone:
+        return ""
+    return re.sub(r"\D", "", phone)
+
+
+def _is_timestamp_valid(message: dict[str, Any], *, now_ts: int) -> bool:
+    raw_ts = message.get("timestamp")
+    if raw_ts is None:
+        return True
+    try:
+        msg_ts = int(str(raw_ts))
+    except (ValueError, TypeError):
+        return False
+    if now_ts - msg_ts > MAX_WEBHOOK_AGE_SECONDS:
+        return False
+    if msg_ts - now_ts > MAX_WEBHOOK_FUTURE_SECONDS:
+        return False
+    return True
+
+
+def _iter_messages(body: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    entries = body.get("entry")
+    if not isinstance(entries, list):
+        return
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        changes = entry.get("changes")
+        if not isinstance(changes, list):
+            continue
+        for change in changes:
+            if not isinstance(change, dict):
+                continue
+            value = change.get("value")
+            if not isinstance(value, dict):
+                continue
+            messages = value.get("messages")
+            if not isinstance(messages, list):
+                continue
+            for msg in messages:
+                if isinstance(msg, dict):
+                    yield msg
+
+
+def _extract_button_payload(message: dict[str, Any]) -> str | None:
+    msg_type = message.get("type")
+    if msg_type == "button":
+        button = message.get("button")
+        if isinstance(button, dict) and isinstance(button.get("payload"), str):
+            return str(button["payload"])
+    elif msg_type == "interactive":
+        interactive = message.get("interactive")
+        if isinstance(interactive, dict):
+            button_reply = interactive.get("button_reply")
+            if isinstance(button_reply, dict) and isinstance(button_reply.get("id"), str):
+                return str(button_reply["id"])
+    return None
+
+
+def _get_whatsapp_client(request: Request) -> WhatsAppClient:
+    client = getattr(request.app.state, "whatsapp_client", None)
+    if client is not None:
+        return client  # type: ignore[no-any-return]
+    return build_whatsapp_client_from_env()
+
+
+@router.get("/webhooks/whatsapp", response_class=PlainTextResponse)
+def verify_whatsapp_webhook(
+    hub_mode: Annotated[str | None, Query(alias="hub.mode")] = None,
+    hub_verify_token: Annotated[str | None, Query(alias="hub.verify_token")] = None,
+    hub_challenge: Annotated[str | None, Query(alias="hub.challenge")] = None,
+) -> PlainTextResponse:
+    expected_token = os.getenv("WHATSAPP_VERIFY_TOKEN", "")
+    if (
+        hub_mode != "subscribe"
+        or not expected_token
+        or not hub_verify_token
+        or not hmac.compare_digest(hub_verify_token, expected_token)
+        or hub_challenge is None
+    ):
+        raise HTTPException(status_code=403, detail="Webhook verification failed")
+    return PlainTextResponse(content=hub_challenge, status_code=200)
+
+
+@router.post(
+    "/webhooks/whatsapp",
+    dependencies=[Depends(enforce_webhook_rate_limit)],
+)
+async def receive_whatsapp_webhook(
+    request: Request,
+    session: Annotated[Session, Depends(get_db_session)],
+    x_hub_signature_256: Annotated[str | None, Header(alias="X-Hub-Signature-256")] = None,
+) -> dict[str, str]:
+    app_secret = os.getenv("WHATSAPP_APP_SECRET", "")
+    raw_body = await request.body()
+    if not verify_webhook_signature(app_secret, raw_body, x_hub_signature_256):
+        raise HTTPException(status_code=403, detail="Invalid webhook signature")
+
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON payload") from exc
+
+    if not isinstance(payload, dict):
+        return {"status": "ignored"}
+
+    now_ts = int(time.time())
+    last_status = "ignored"
+
+    for message in _iter_messages(payload):
+        if not _is_timestamp_valid(message, now_ts=now_ts):
+            continue
+
+        button_payload = _extract_button_payload(message)
+        if button_payload is None:
+            continue
+
+        parsed = parse_hold_payload(button_payload)
+        if parsed is None:
+            continue
+
+        clinic_id, post_id = parsed
+        clinic = session.execute(
+            select(Clinic).where(Clinic.id == clinic_id)
+        ).scalar_one_or_none()
+        if clinic is None or clinic.whatsapp_consent is not True:
+            continue
+
+        sender = message.get("from")
+        sender_digits = _normalize_digits(sender if isinstance(sender, str) else None)
+        clinic_digits = _normalize_digits(clinic.whatsapp_number)
+        if not sender_digits or not clinic_digits or sender_digits != clinic_digits:
+            continue
+
+        post = session.execute(
+            select(Post)
+            .where(Post.clinic_id == clinic_id, Post.id == post_id)
+            .with_for_update()
+        ).scalar_one_or_none()
+        if post is None:
+            last_status = "not_found"
+            continue
+
+        if post.status == PostStatus.PUBLISHED.value:
+            last_status = "already_published"
+            continue
+
+        if post.status == PostStatus.ON_HOLD.value:
+            last_status = "on_hold"
+            continue
+
+        PostRepository(session).transition_status(clinic_id, post_id, PostStatus.ON_HOLD)
+        session.commit()
+        last_status = "on_hold"
+
+        try:
+            client = _get_whatsapp_client(request)
+            result = client.send_text(
+                to=str(sender),
+                body=f'Got it — "{post.title}" has been placed on hold and will not be published.',
+            )
+            NotificationRepository(session).create(
+                clinic_id,
+                post_id=post.id,
+                notification_type="hold_confirmation",
+                status="sent",
+                provider_message_id=result.message_id,
+            )
+            session.commit()
+        except WhatsAppAPIError:
+            logger.exception(
+                "Failed to send WhatsApp HOLD confirmation for clinic=%s post=%s",
+                clinic_id,
+                post.id,
+            )
+
+    return {"status": last_status}
+
+
+@router.get(
+    "/preview/{token}",
+    response_class=HTMLResponse,
+    dependencies=[Depends(enforce_preview_rate_limit)],
+)
+def render_post_preview(
+    token: str,
+    request: Request,
+    session: Annotated[Session, Depends(get_db_session)],
+) -> HTMLResponse:
+    secret = os.getenv("PREVIEW_SIGNING_SECRET", "")
+    try:
+        claims = verify_preview_token(token, secret=secret)
+    except PreviewTokenExpiredError as exc:
+        raise HTTPException(status_code=410, detail="Preview link expired") from exc
+    except PreviewTokenError as exc:
+        raise HTTPException(status_code=403, detail="Invalid preview link") from exc
+
+    post = session.execute(
+        select(Post).where(
+            Post.clinic_id == claims.clinic_id,
+            Post.id == claims.post_id,
+        )
+    ).scalar_one_or_none()
+    if post is None:
+        raise HTTPException(status_code=404, detail="Post not found")
+
+    clinic = session.execute(
+        select(Clinic).where(Clinic.id == claims.clinic_id)
+    ).scalar_one_or_none()
+
+    sections = post.sections if isinstance(post.sections, list) else []
+    summary = post.summary or post.meta_description
+
+    return _templates.TemplateResponse(
+        request=request,
+        name="preview.html",
+        context={
+            "title": post.title,
+            "slug": post.slug,
+            "status": post.status,
+            "clinic_name": clinic.name if clinic is not None else "",
+            "sections": sections,
+            "summary": summary,
+        },
+        headers={"Content-Security-Policy": PREVIEW_CSP_HEADER},
+    )
+
+```
+
+workers/runner.py
+
+```python
+from __future__ import annotations
+
+import logging
+import threading
+import time
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+
+from sqlalchemy import and_, select
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.db.models import Job, JobStatus
+from workers.registry import JobHandler, JobRegistry
+
+logger = logging.getLogger(__name__)
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _format_error(exc: Exception) -> str:
+    message = str(exc).strip()
+    if message:
+        return f"{type(exc).__name__}: {message}"
+    return type(exc).__name__
+
+
+def calculate_backoff_seconds(
+    attempt: int,
+    *,
+    base_delay_seconds: float,
+    max_backoff_seconds: float,
+) -> float:
+    """Compute capped exponential backoff delay: base * 2**(attempt - 1)."""
+    if attempt < 1:
+        raise ValueError("attempt must be at least 1.")
+    if base_delay_seconds < 0:
+        raise ValueError("base_delay_seconds must be non-negative.")
+    if max_backoff_seconds < 0:
+        raise ValueError("max_backoff_seconds must be non-negative.")
+
+    exponent = attempt - 1
+    delay = base_delay_seconds * (2.0**exponent) if exponent < 1024 else max_backoff_seconds
+    return min(delay, max_backoff_seconds)
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerConfig:
+    """Configuration for retry limits, exponential backoff, and polling."""
+
+    max_attempts: int = 3
+    base_delay_seconds: float = 60.0
+    max_backoff_seconds: float = 3600.0
+    poll_interval_seconds: float = 1.0
+
+    def __post_init__(self) -> None:
+        if self.max_attempts < 1:
+            raise ValueError("max_attempts must be at least 1.")
+        if self.base_delay_seconds < 0:
+            raise ValueError("base_delay_seconds must be non-negative.")
+        if self.max_backoff_seconds < 0:
+            raise ValueError("max_backoff_seconds must be non-negative.")
+        if self.poll_interval_seconds < 0:
+            raise ValueError("poll_interval_seconds must be non-negative.")
+
+
+@dataclass(frozen=True, slots=True)
+class JobExecutionResult:
+    """Outcome of claiming and processing a single job."""
+
+    job_id: uuid.UUID
+    clinic_id: uuid.UUID | None
+    job_type: str
+    status: JobStatus
+    attempts: int
+    next_run_at: datetime | None
+    last_error: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class _ClaimedJob:
+    job_id: uuid.UUID
+    clinic_id: uuid.UUID | None
+    job_type: str
+    attempts: int
+
+
+class JobRunner:
+    """Postgres-backed job worker using FOR UPDATE SKIP LOCKED."""
+
+    def __init__(
+        self,
+        session_factory: sessionmaker[Session],
+        registry: JobRegistry,
+        *,
+        config: WorkerConfig | None = None,
+        clock: Callable[[], datetime] = _utc_now,
+        sleep: Callable[[float], None] = time.sleep,
+        on_terminal_failure: Callable[[JobExecutionResult], None] | None = None,
+    ) -> None:
+        self._session_factory = session_factory
+        self._registry = registry
+        self._config = config if config is not None else WorkerConfig()
+        self._clock = clock
+        self._sleep = sleep
+        self._on_terminal_failure = on_terminal_failure
+
+    def _now(self) -> datetime:
+        current = self._clock()
+        if current.tzinfo is None or current.utcoffset() is None:
+            raise ValueError("clock must return a timezone-aware datetime.")
+        return current
+
+    def _load_scoped_job(
+        self,
+        session: Session,
+        claimed: _ClaimedJob,
+        *,
+        for_update: bool,
+    ) -> Job:
+        clinic_filter = (
+            Job.clinic_id == claimed.clinic_id
+            if claimed.clinic_id is not None
+            else Job.clinic_id.is_(None)
+        )
+        stmt = select(Job).where(and_(Job.id == claimed.job_id, clinic_filter))
+        if for_update:
+            stmt = stmt.with_for_update()
+        job = session.scalars(stmt).first()
+        if job is None:
+            raise LookupError(f"Claimed job {claimed.job_id} no longer exists.")
+        return job
+
+    def _claim_next_job(self) -> _ClaimedJob | None:
+        now = self._now()
+        with self._session_factory() as session:
+            stmt = (
+                select(Job)
+                .where(
+                    and_(
+                        Job.status == JobStatus.QUEUED.value,
+                        Job.run_at <= now,
+                    )
+                )
+                .order_by(Job.run_at.asc(), Job.created_at.asc(), Job.id.asc())
+                .limit(1)
+                .with_for_update(skip_locked=True)
+            )
+            job = session.scalars(stmt).first()
+            if job is None:
+                session.rollback()
+                return None
+
+            job.status = JobStatus.RUNNING.value
+            job.locked_at = now
+            job.attempts += 1
+            claimed = _ClaimedJob(
+                job_id=job.id,
+                clinic_id=job.clinic_id,
+                job_type=job.type,
+                attempts=job.attempts,
+            )
+            session.commit()
+            return claimed
+
+    def _execute_handler(self, claimed: _ClaimedJob, handler: JobHandler) -> None:
+        with self._session_factory() as session:
+            try:
+                job = self._load_scoped_job(session, claimed, for_update=False)
+                handler(session, job)
+                session.commit()
+            except Exception:
+                session.rollback()
+                raise
+
+    def _mark_completed(self, claimed: _ClaimedJob) -> JobExecutionResult:
+        with self._session_factory() as session:
+            job = self._load_scoped_job(session, claimed, for_update=True)
+            job.status = JobStatus.COMPLETED.value
+            job.locked_at = None
+            job.last_error = None
+            session.commit()
+            return JobExecutionResult(
+                job_id=job.id,
+                clinic_id=job.clinic_id,
+                job_type=job.type,
+                status=JobStatus.COMPLETED,
+                attempts=job.attempts,
+                next_run_at=None,
+                last_error=None,
+            )
+
+    def _record_failure(
+        self,
+        claimed: _ClaimedJob,
+        *,
+        error_message: str,
+        allow_retry: bool,
+    ) -> JobExecutionResult:
+        now = self._now()
+        with self._session_factory() as session:
+            job = self._load_scoped_job(session, claimed, for_update=True)
+            job.last_error = error_message
+            job.locked_at = None
+
+            next_run_at: datetime | None
+            if allow_retry and job.attempts < self._config.max_attempts:
+                delay = calculate_backoff_seconds(
+                    job.attempts,
+                    base_delay_seconds=self._config.base_delay_seconds,
+                    max_backoff_seconds=self._config.max_backoff_seconds,
+                )
+                retry_at = now + timedelta(seconds=delay)
+                next_run_at = retry_at
+                job.status = JobStatus.QUEUED.value
+                job.run_at = retry_at
+                final_status = JobStatus.QUEUED
+                logger.warning(
+                    "Job %s (%s) attempt %d/%d failed; retrying in %.2fs: %s",
+                    job.id,
+                    job.type,
+                    job.attempts,
+                    self._config.max_attempts,
+                    delay,
+                    error_message,
+                    extra={
+                        "job_id": str(job.id),
+                        "clinic_id": str(job.clinic_id) if job.clinic_id else None,
+                        "job_type": job.type,
+                    },
+                )
+            else:
+                next_run_at = None
+                job.status = JobStatus.FAILED.value
+                final_status = JobStatus.FAILED
+                logger.error(
+                    "Job %s (%s) failed permanently on attempt %d: %s",
+                    job.id,
+                    job.type,
+                    job.attempts,
+                    error_message,
+                    extra={
+                        "job_id": str(job.id),
+                        "clinic_id": str(job.clinic_id) if job.clinic_id else None,
+                        "job_type": job.type,
+                    },
+                )
+
+            session.commit()
+            result = JobExecutionResult(
+                job_id=job.id,
+                clinic_id=job.clinic_id,
+                job_type=job.type,
+                status=final_status,
+                attempts=job.attempts,
+                next_run_at=next_run_at,
+                last_error=job.last_error,
+            )
+
+        if final_status == JobStatus.FAILED and self._on_terminal_failure is not None:
+            try:
+                self._on_terminal_failure(result)
+            except Exception:
+                logger.exception("Terminal failure callback raised an error for job %s", result.job_id)
+
+        return result
+
+    def run_once(self) -> JobExecutionResult | None:
+        """Claim and process at most one due job."""
+        claimed = self._claim_next_job()
+        if claimed is None:
+            return None
+
+        handler = self._registry.lookup(claimed.job_type)
+        if handler is None:
+            return self._record_failure(
+                claimed,
+                error_message=f"No handler registered for job type: {claimed.job_type!r}",
+                allow_retry=False,
+            )
+
+        try:
+            self._execute_handler(claimed, handler)
+        except Exception as exc:
+            return self._record_failure(
+                claimed,
+                error_message=_format_error(exc),
+                allow_retry=True,
+            )
+
+        return self._mark_completed(claimed)
+
+    def run_forever(
+        self,
+        *,
+        stop_event: threading.Event | None = None,
+        max_jobs: int | None = None,
+    ) -> list[JobExecutionResult]:
+        """Continuously poll and execute due jobs until stopped or max_jobs reached."""
+        if max_jobs is not None and max_jobs < 1:
+            raise ValueError("max_jobs must be at least 1 when provided.")
+
+        results: list[JobExecutionResult] = []
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                break
+            if max_jobs is not None and len(results) >= max_jobs:
+                break
+
+            result = self.run_once()
+            if result is not None:
+                results.append(result)
+                continue
+
+            if stop_event is not None:
+                stop_event.wait(self._config.poll_interval_seconds)
+            else:
+                self._sleep(self._config.poll_interval_seconds)
+
+        return results
+
+```
+
+scripts/backup_db.sh
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+BACKUP_DIR="${BACKUP_DIR:-./backups}"
+RETENTION_DAYS="${BACKUP_RETENTION_DAYS:-14}"
+TIMESTAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+OUT_FILE="${BACKUP_DIR}/clinic_blog_${TIMESTAMP}.sql.gz"
+
+mkdir -p "${BACKUP_DIR}"
+
+if [[ -n "${DATABASE_URL:-}" ]]; then
+  PG_URI="${DATABASE_URL/postgresql+psycopg:\/\//postgresql://}"
+  pg_dump "${PG_URI}" --no-owner --no-privileges | gzip > "${OUT_FILE}"
+else
+  : "${POSTGRES_USER:?POSTGRES_USER is required when DATABASE_URL is unset}"
+  : "${POSTGRES_DB:?POSTGRES_DB is required when DATABASE_URL is unset}"
+  PGHOST="${POSTGRES_HOST:-localhost}" \
+  PGPORT="${POSTGRES_PORT:-5432}" \
+  PGPASSWORD="${POSTGRES_PASSWORD:-}" \
+  pg_dump -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" --no-owner --no-privileges | gzip > "${OUT_FILE}"
+fi
+
+find "${BACKUP_DIR}" -type f -name "clinic_blog_*.sql.gz" -mtime +"${RETENTION_DAYS}" -delete
+echo "Backup written to ${OUT_FILE}"
+
+```
+
+scripts/backup_db.ps1
+
+```powershell
+$ErrorActionPreference = "Stop"
+
+$BackupDir = if ($env:BACKUP_DIR) { $env:BACKUP_DIR } else { ".\backups" }
+$RetentionDays = if ($env:BACKUP_RETENTION_DAYS) { [int]$env:BACKUP_RETENTION_DAYS } else { 14 }
+$Timestamp = (Get-Date).ToUniversalTime().ToString("yyyyMMddTHHmmssZ")
+$OutFile = Join-Path $BackupDir "clinic_blog_$Timestamp.sql"
+
+New-Item -ItemType Directory -Force -Path $BackupDir | Out-Null
+
+if ($env:DATABASE_URL) {
+    $PgUri = $env:DATABASE_URL -replace '^postgresql\+psycopg://', 'postgresql://'
+    & pg_dump $PgUri --no-owner --no-privileges --file $OutFile
+} else {
+    if (-not $env:POSTGRES_USER -or -not $env:POSTGRES_DB) {
+        throw "Set DATABASE_URL or both POSTGRES_USER and POSTGRES_DB."
+    }
+    $env:PGHOST = if ($env:POSTGRES_HOST) { $env:POSTGRES_HOST } else { "localhost" }
+    $env:PGPORT = if ($env:POSTGRES_PORT) { $env:POSTGRES_PORT } else { "5432" }
+    if ($env:POSTGRES_PASSWORD) { $env:PGPASSWORD = $env:POSTGRES_PASSWORD }
+    & pg_dump -U $env:POSTGRES_USER -d $env:POSTGRES_DB --no-owner --no-privileges --file $OutFile
+}
+
+if ($LASTEXITCODE -ne 0) {
+    throw "pg_dump failed with exit code $LASTEXITCODE"
+}
+
+$Cutoff = (Get-Date).AddDays(-$RetentionDays)
+Get-ChildItem -Path $BackupDir -Filter "clinic_blog_*.sql" |
+    Where-Object { $_.LastWriteTime -lt $Cutoff } |
+    Remove-Item -Force
+
+Write-Host "Backup written to $OutFile"
+
+```
+
+scripts/e2e.ps1
+
+```powershell
+$ErrorActionPreference = "Stop"
+
+$env:RUN_LIVE_TESTS = "0"
+uv run pytest -m e2e
+
+```
+
+README.md
+
+```markdown
+# Autonomous Clinic Blog Service
+
+An autonomous, multi-tenant blog service for health clinics. It plans monthly topics from search data, drafts articles grounded in approved source documents, fact-checks every claim with a second model family, sends a WhatsApp preview 24 hours before publishing (reply `HOLD` to stop it), publishes to each clinic's website via a standalone PHP bridge, verifies the live page, and sends the published link on WhatsApp.
+
+## Stack
+
+- **Backend:** Python 3.12, FastAPI, Pydantic, Jinja2, SQLAlchemy 2.x, Alembic
+- **Database:** PostgreSQL + `pgvector` (1536-dim embeddings) + Postgres-backed job queue (`FOR UPDATE SKIP LOCKED`, no Redis)
+- **Publishing Bridge:** Standalone PHP 8.6-compatible `bridge/bridge.php`
+- **Tooling:** `uv`, `pytest`, `ruff`, `mypy`
+
+## Quick Start
+
+1. **Install dependencies**
+   ```bash
+   uv sync
+
+```
+
+2. **Configure environment variables** (see list below; minimum for local dev: `DATABASE_URL`, `BRIDGE_ENCRYPTION_KEY`, `ADMIN_USERNAME`, `ADMIN_PASSWORD`, `ADMIN_SESSION_SECRET`, `PREVIEW_SIGNING_SECRET`, `APP_BASE_URL`).
+3. **Run database migrations**
+```bash
+uv run alembic upgrade head
+
+```
+
+
+4. **Start the API & Admin UI**
+```bash
+uv run uvicorn app.main:app --reload
+
+```
+
+
+* Health check: `GET /health`
+* Admin UI: `GET /admin/login`
+
+
+
+## Environment Variables
+
+| Category | Variables |
+| --- | --- |
+| App / DB | `DATABASE_URL`, `APP_ENV`, `APP_HOST`, `APP_PORT`, `LOG_LEVEL` |
+| Encryption | `BRIDGE_ENCRYPTION_KEY` (Fernet key) |
+| LLM / Search | `OPENAI_API_KEY`, `GEMINI_API_KEY`, `DATAFORSEO_LOGIN`, `DATAFORSEO_PASSWORD` |
+| Admin UI | `ADMIN_USERNAME`, `ADMIN_PASSWORD`, `ADMIN_SESSION_SECRET` |
+| WhatsApp | `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_VERIFY_TOKEN`, `WHATSAPP_APP_SECRET`, `PREVIEW_SIGNING_SECRET`, `APP_BASE_URL`, `ADMIN_WHATSAPP_PHONE` |
+| Rate Limits | `WEBHOOK_RATE_LIMIT_PER_MIN` (default `60`), `PREVIEW_RATE_LIMIT_PER_MIN` (default `30`) |
+
+## Testing & Verification
+
+```powershell
+# Full unit & integration test suite
+uv run pytest
+
+# Offline end-to-end flow (fake providers + local PHP bridge when php is on PATH)
+.\scripts\e2e.ps1
+
+# Lint, format, and strict type checking
+uv run ruff check .
+uv run ruff format --check .
+uv run mypy .
+
+```
+
+## Database Backups
+
+* **Linux (production):** `bash scripts/backup_db.sh`
+* **Windows (PowerShell):** `.\scripts\backup_db.ps1`
+
+See `docs/RUNBOOK.md` for operational procedures.
+
+```
+
+docs/RUNBOOK.md
+```markdown
+# Operations Runbook
+
+## 1. Post Held for Review (`HELD_FOR_REVIEW`) or Clinic `HOLD` (`ON_HOLD`)
+1. Open `/admin/clinics/{clinic_id}/posts/{post_id}` to inspect the quality scorecard and flagged claims.
+2. Edit the article directly in the Admin UI (creates an `admin_edit` version snapshot) or trigger **Regenerate**.
+3. Click **Release Hold** when ready to resume scheduled publishing.
+
+## 2. Publish Failure (`FAILED`)
+- The publish worker retries automatically at `+5m`, `+30m`, and `+2h` before marking the post `FAILED` and alerting `ADMIN_WHATSAPP_PHONE`.
+- Check `/admin/logs` for the exact HTTP/bridge error.
+- Verify the clinic's `bridge.php` endpoint is reachable over HTTPS and that the clinic's decrypted bridge secret matches the server's secret file.
+- After fixing, re-queue `publish_post` from the Admin UI (`run-now`).
+
+## 3. Clinic Monthly LLM Spend Cap Reached
+- Monthly spend caps are configured in `config/models.yaml` (`default_monthly_spend_cap_usd`) and tracked in `llm_usage`.
+- Inspect per-clinic spend on `/admin/logs`.
+- Pause the clinic or raise its cap if legitimate, then re-run failed jobs.
+
+## 4. Rate Limits on Webhook & Preview Routes
+- `POST /webhooks/whatsapp` defaults to `60 req/min` per IP (`WEBHOOK_RATE_LIMIT_PER_MIN`).
+- `GET /preview/{token}` defaults to `30 req/min` per IP (`PREVIEW_RATE_LIMIT_PER_MIN`).
+- Exceeding limits returns HTTP `429` with a `Retry-After` header.
+
+## 5. Database Backup & Restore
+- **Backup (Linux):** `bash scripts/backup_db.sh` (writes timestamped `.sql.gz` into `./backups` and prunes files older than `BACKUP_RETENTION_DAYS`, default 14).
+- **Restore (Linux):**
+  ```bash
+  gunzip -c backups/clinic_blog_<TIMESTAMP>.sql.gz | psql "$DATABASE_URL"
+
+```
+
+```
+
+tests/test_hardening.py
+```python
+from __future__ import annotations
+
+import json
+import logging
+import os
+import uuid
+from datetime import UTC, datetime
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.alerts import build_job_terminal_failure_alerter
+from app.db.models import Job, JobStatus
+from app.db.repositories import SystemJobRepository
+from app.db.session import create_db_engine, create_session_factory
+from app.logging_config import JsonLogFormatter
+from app.main import create_app
+from app.rate_limit import reset_rate_limiters
+from whatsapp.client import FakeWhatsAppClient
+from workers.registry import JobRegistry
+from workers.runner import JobRunner, WorkerConfig
+
+TEST_DB_URL = os.getenv("TEST_DATABASE_URL") or os.getenv("DATABASE_URL")
+
+
+def _get_session_factory() -> sessionmaker[Session]:
+    if not TEST_DB_URL:
+        pytest.skip("DATABASE_URL / TEST_DATABASE_URL not set")
+    engine = create_db_engine(TEST_DB_URL)
+    return create_session_factory(engine)
+
+
+def test_json_log_formatter_outputs_structured_json() -> None:
+    formatter = JsonLogFormatter()
+    record = logging.LogRecord(
+        name="clinic.worker",
+        level=logging.ERROR,
+        pathname=__file__,
+        lineno=42,
+        msg="Publish failed for post %s",
+        args=("post-123",),
+        exc_info=None,
+    )
+    record.clinic_id = "clinic-1"
+    record.job_id = "job-9"
+
+    rendered = formatter.format(record)
+    parsed = json.loads(rendered)
+    assert parsed["level"] == "ERROR"
+    assert parsed["logger"] == "clinic.worker"
+    assert parsed["message"] == "Publish failed for post post-123"
+    assert parsed["clinic_id"] == "clinic-1"
+    assert parsed["job_id"] == "job-9"
+    assert "timestamp" in parsed
+
+
+def test_rate_limits_on_webhook_and_preview_routes(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("WHATSAPP_APP_SECRET", "test-secret")
+    monkeypatch.setenv("PREVIEW_SIGNING_SECRET", "preview-secret")
+    reset_rate_limiters(webhook_max_requests=2, preview_max_requests=2)
+
+    app = create_app()
+    client = TestClient(app)
+
+    try:
+        # Preview route: first 2 pass rate limit (return 403 for invalid token), 3rd returns 429
+        for _ in range(2):
+            res = client.get("/preview/not-a-valid-token")
+            assert res.status_code == 403
+        limited_preview = client.get("/preview/not-a-valid-token")
+        assert limited_preview.status_code == 429
+        assert "Retry-After" in limited_preview.headers
+
+        # Webhook route: first 2 pass rate limit (return 403 for bad sig), 3rd returns 429
+        for _ in range(2):
+            res = client.post("/webhooks/whatsapp", content=b"{}")
+            assert res.status_code == 403
+        limited_webhook = client.post("/webhooks/whatsapp", content=b"{}")
+        assert limited_webhook.status_code == 429
+        assert "Retry-After" in limited_webhook.headers
+    finally:
+        reset_rate_limiters(webhook_max_requests=60, preview_max_requests=30)
+
+
+def test_unhandled_app_exception_sends_admin_whatsapp_alert(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ADMIN_WHATSAPP_PHONE", "+15550009999")
+    fake_client = FakeWhatsAppClient()
+
+    app = create_app()
+    app.state.whatsapp_client = fake_client
+
+    @app.get("/_test_boom")
+    def _boom() -> dict[str, str]:
+        raise RuntimeError("boom-unhandled")
+
+    client = TestClient(app, raise_server_exceptions=False)
+    res = client.get("/_test_boom")
+    assert res.status_code == 500
+    assert len(fake_client.sent_messages) == 1
+    alert = fake_client.sent_messages[0]
+    assert alert["kind"] == "admin_alert"
+    assert alert["to"] == "+15550009999"
+    assert "boom-unhandled" in alert["reason"]
+
+
+def test_job_runner_terminal_failure_triggers_admin_alert(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    factory = _get_session_factory()
+    monkeypatch.setenv("ADMIN_WHATSAPP_PHONE", "+15550008888")
+
+    fake_client = FakeWhatsAppClient()
+    registry = JobRegistry()
+
+    def _always_fail(session: Session, job: Job) -> None:
+        raise RuntimeError("permanent-crash")
+
+    job_type = f"test_crash_{uuid.uuid4().hex[:8]}"
+    registry.register(job_type, _always_fail)
+
+    runner = JobRunner(
+        session_factory=factory,
+        registry=registry,
+        config=WorkerConfig(max_attempts=1, base_delay_seconds=0.0),
+        on_terminal_failure=build_job_terminal_failure_alerter(client=fake_client),
+    )
+
+    with factory() as session:
+        job = SystemJobRepository(session).enqueue(
+            clinic_id=None,
+            job_type=job_type,
+            payload={"k": "v"},
+            run_at=datetime.now(UTC),
+        )
+        session.commit()
+        job_id = job.id
+
+    try:
+        result = runner.run_once()
+        assert result is not None
+        assert result.status == JobStatus.FAILED
+        assert len(fake_client.sent_messages) == 1
+        alert = fake_client.sent_messages[0]
+        assert alert["kind"] == "admin_alert"
+        assert alert["to"] == "+15550008888"
+        assert "permanent-crash" in alert["reason"]
+    finally:
+        with factory() as session:
+            session.query(Job).filter(Job.id == job_id).delete()
+            session.commit()
+
+```
+
+tests/test_e2e_offline.py
+
+```python
+from __future__ import annotations
+
+import os
+import shutil
+import socket
+import subprocess
+import time
+import uuid
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+from cryptography.fernet import Fernet
+from fastapi.testclient import TestClient
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.clinic_profile import encrypt_bridge_secret
+from app.db.models import (
+    Clinic,
+    ContentPlan,
+    Job,
+    LLMUsage,
+    Notification,
+    PlanItem,
+    Post,
+    PostStatus,
+    PostVersion,
+    PublishLog,
+    SourceChunk,
+    SourceDocument,
+)
+from app.db.repositories import JobRepository
+from app.db.session import create_db_engine, create_session_factory
+from app.main import create_app
+from app.rate_limit import reset_rate_limiters
+from publish.publisher import PublishPayload, PublishResult, UnpublishResult, VerifyResult
+from publish.worker import (
+    PUBLISH_POST_JOB_TYPE,
+    make_publish_post_handler,
+)
+from whatsapp.client import FakeWhatsAppClient
+from whatsapp.preview import create_preview_token
+from whatsapp.webhook import PREVIEW_CSP_HEADER
+from whatsapp.worker import (
+    SEND_POST_PREVIEW_JOB_TYPE,
+    SEND_PUBLISH_CONFIRMATION_JOB_TYPE,
+    register_whatsapp_workers,
+)
+from workers.registry import JobRegistry
+from workers.runner import JobRunner
+
+TEST_DB_URL = os.getenv("TEST_DATABASE_URL") or os.getenv("DATABASE_URL")
+
+
+def _get_session_factory() -> sessionmaker[Session]:
+    if not TEST_DB_URL:
+        pytest.skip("DATABASE_URL / TEST_DATABASE_URL not set")
+    engine = create_db_engine(TEST_DB_URL)
+    return create_session_factory(engine)
+
+
+def _find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+class _StubPublisher:
+    """In-process fallback publisher used only if PHP CLI is not installed."""
+
+    def __init__(self, base_url: str) -> None:
+        self._base_url = base_url.rstrip("/")
+
+    def publish(self, payload: PublishPayload) -> PublishResult:
+        return PublishResult(
+            remote_id=f"stub-{payload.slug}",
+            public_url=f"{self._base_url}/blog/{payload.slug}.html",
+            raw_response={"ok": True, "stub": True},
+        )
+
+    def update(self, remote_id: str, payload: PublishPayload) -> PublishResult:
+        return self.publish(payload)
+
+    def unpublish(self, remote_id: str) -> UnpublishResult:
+        return UnpublishResult(removed=True, raw_response={"ok": True})
+
+    def verify(self, public_url: str) -> VerifyResult:
+        return VerifyResult(ok=True, status_code=200, raw_response={"ok": True})
+
+
+@pytest.mark.e2e
+def test_offline_full_flow_end_to_end(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Offline E2E: encrypted clinic -> preview -> live/stub publish -> confirmation."""
+    factory = _get_session_factory()
+    reset_rate_limiters(webhook_max_requests=60, preview_max_requests=30)
+
+    fernet_key = Fernet.generate_key().decode("ascii")
+    monkeypatch.setenv("BRIDGE_ENCRYPTION_KEY", fernet_key)
+    monkeypatch.setenv("PREVIEW_SIGNING_SECRET", "e2e-preview-secret")
+    monkeypatch.setenv("APP_BASE_URL", "https://clinic-blog.example.com")
+    monkeypatch.setenv("ADMIN_WHATSAPP_PHONE", "+15559990000")
+
+    clinic_id = uuid.uuid4()
+    bridge_secret = "e2e-bridge-shared-secret"
+    encrypted_secret = encrypt_bridge_secret(bridge_secret)
+
+    php_bin = shutil.which("php")
+    php_proc: subprocess.Popen[bytes] | None = None
+    use_real_php = False
+    bridge_url = "https://e2e-clinic.example.com/bridge.php"
+    website_url = "https://e2e-clinic.example.com"
+
+    if php_bin and Path("bridge/bridge.php").exists():
+        docroot = tmp_path / "docroot"
+        docroot.mkdir()
+        shutil.copy2("bridge/bridge.php", docroot / "bridge.php")
+        if Path("bridge/template.html").exists():
+            shutil.copy2("bridge/template.html", docroot / "template.html")
+        secret_file = tmp_path / "bridge_secret.txt"
+        secret_file.write_text(bridge_secret, encoding="utf-8")
+
+        port = _find_free_port()
+        env = os.environ.copy()
+        env["CLINIC_BRIDGE_SECRET_FILE"] = str(secret_file)
+        env["CLINIC_BRIDGE_CLINIC_ID"] = str(clinic_id)
+        env["CLINIC_BRIDGE_STATE_DIR"] = str(tmp_path / "state")
+        php_proc = subprocess.Popen(
+            [php_bin, "-S", f"127.0.0.1:{port}", "-t", str(docroot)],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        time.sleep(0.5)
+        if php_proc.poll() is None:
+            use_real_php = True
+            website_url = f"http://127.0.0.1:{port}"
+            bridge_url = f"{website_url}/bridge.php"
+
+    fake_wa = FakeWhatsAppClient()
+    registry = JobRegistry()
+    register_whatsapp_workers(registry, client=fake_wa)
+
+    if use_real_php:
+        registry.register(
+            PUBLISH_POST_JOB_TYPE,
+            make_publish_post_handler(allow_private_urls=True),
+        )
+    else:
+        stub_pub = _StubPublisher(website_url)
+        registry.register(
+            PUBLISH_POST_JOB_TYPE,
+            make_publish_post_handler(
+                publisher_factory=lambda _clinic: stub_pub,
+                verify_live_fn=lambda url, **_: None,
+            ),
+        )
+
+    runner = JobRunner(session_factory=factory, registry=registry)
+    post_id = uuid.uuid4()
+
+    with factory() as session:
+        clinic = Clinic(
+            id=clinic_id,
+            name="E2E Spine & Physio Clinic",
+            website=website_url,
+            niche="physiotherapy",
+            timezone="Asia/Kolkata",
+            whatsapp_number="+15551234567",
+            whatsapp_consent=True,
+            whatsapp_consent_at=datetime.now(UTC),
+            bridge_url=bridge_url,
+            bridge_secret_encrypted=encrypted_secret,
+        )
+        post = Post(
+            id=post_id,
+            clinic_id=clinic_id,
+            title="Evidence-Based Exercises for Lower Back Pain",
+            slug=f"lower-back-pain-{uuid.uuid4().hex[:6]}",
+            status=PostStatus.SCHEDULED.value,
+            summary="Gentle daily mobility exercises supported by physiotherapy guidelines.",
+            meta_description="Gentle daily mobility exercises for lower back pain relief.",
+            sections=[
+                {
+                    "h2": "Why Gentle Mobility Helps",
+                    "body_markdown": "Controlled movement reduces stiffness and supports recovery.",
+                }
+            ],
+        )
+        session.add_all([clinic, post])
+        session.flush()
+
+        JobRepository(session).enqueue(
+            clinic_id=clinic_id,
+            job_type=SEND_POST_PREVIEW_JOB_TYPE,
+            payload={"post_id": str(post_id)},
+            run_at=datetime.now(UTC),
+        )
+        session.commit()
+
+    try:
+        # 1. Process preview job
+        preview_res = runner.run_once()
+        assert preview_res is not None
+        assert preview_res.job_type == SEND_POST_PREVIEW_JOB_TYPE
+        assert any(m["kind"] == "preview" for m in fake_wa.sent_messages)
+
+        # 2. Verify HTML preview page renders with CSP header
+        app = create_app()
+        app.state.session_factory = factory
+        app.state.whatsapp_client = fake_wa
+        http_client = TestClient(app)
+
+        token = create_preview_token(
+            clinic_id=clinic_id,
+            post_id=post_id,
+            secret="e2e-preview-secret",
+        )
+        page = http_client.get(f"/preview/{token}")
+        assert page.status_code == 200
+        assert page.headers.get("Content-Security-Policy") == PREVIEW_CSP_HEADER
+        assert "Evidence-Based Exercises for Lower Back Pain" in page.text
+
+        # 3. Enqueue & run publish_post -> automatically enqueues send_publish_confirmation
+        with factory() as session:
+            JobRepository(session).enqueue(
+                clinic_id=clinic_id,
+                job_type=PUBLISH_POST_JOB_TYPE,
+                payload={"post_id": str(post_id)},
+                run_at=datetime.now(UTC),
+            )
+            session.commit()
+
+        pub_res = runner.run_once()
+        assert pub_res is not None
+        assert pub_res.job_type == PUBLISH_POST_JOB_TYPE
+
+        confirm_res = runner.run_once()
+        assert confirm_res is not None
+        assert confirm_res.job_type == SEND_PUBLISH_CONFIRMATION_JOB_TYPE
+
+        # 4. Assert final DB state & WhatsApp confirmation
+        with factory() as session:
+            final_post = session.query(Post).filter(Post.id == post_id).one()
+            assert final_post.status == PostStatus.PUBLISHED.value
+            assert final_post.public_url is not None
+
+        assert any(m["kind"] == "confirmation" for m in fake_wa.sent_messages)
+    finally:
+        if php_proc is not None:
+            php_proc.terminate()
+            php_proc.wait(timeout=5)
+        with factory() as session:
+            session.query(Notification).filter(Notification.clinic_id == clinic_id).delete()
+            session.query(PublishLog).filter(PublishLog.clinic_id == clinic_id).delete()
+            session.query(PostVersion).filter(PostVersion.clinic_id == clinic_id).delete()
+            session.query(Job).filter(Job.clinic_id == clinic_id).delete()
+            session.query(LLMUsage).filter(LLMUsage.clinic_id == clinic_id).delete()
+            session.query(Post).filter(Post.clinic_id == clinic_id).delete()
+            session.query(PlanItem).filter(PlanItem.clinic_id == clinic_id).delete()
+            session.query(ContentPlan).filter(ContentPlan.clinic_id == clinic_id).delete()
+            session.query(SourceChunk).filter(SourceChunk.source_id.in_(
+                session.query(SourceDocument.id).filter(SourceDocument.niche == "e2e_unused")
+            )).delete(synchronize_session=False)
+            session.query(Clinic).filter(Clinic.id == clinic_id).delete()
+            session.commit()
+
+```
+
+### Commands to Run
+
+```powershell
+# 1. Run offline E2E test suite
+.\scripts\e2e.ps1
+
+# 2. Run full test suite (unit + integration + hardening + offline E2E)
+uv run pytest
+
+# 3. Run lint, formatting, and strict type checks
+uv run ruff check .
+uv run ruff format --check .
+uv run mypy .
+
+```
+
+### Assumptions & Uncertainties
+
+* **Assumptions:**
+* `make_publish_post_handler` accepts `allow_private_urls` or `publisher_factory` / `verify_live_fn` keyword arguments (if your exact parameter names in `publish/worker.py` differ slightly, paste the signature from `publish/worker.py` and I will align `tests/test_e2e_offline.py` immediately).
+* `app/main.py` initializes structured JSON logging via `configure_logging()` on `create_app()`; if `pytest` captures logs via `caplog`, it still works because `JsonLogFormatter` is attached to the stdout handler without blocking propagation.
+* In-memory sliding-window rate limiting (`app/rate_limit.py`) is appropriate for single-process hardening-lite with no Redis dependency.
+
+
+* **Uncertainties:**
+* `tests/test_e2e_offline.py` assumes `bridge/bridge.php` reads `CLINIC_BRIDGE_SECRET_FILE`, `CLINIC_BRIDGE_CLINIC_ID`, and `CLINIC_BRIDGE_STATE_DIR` environment variables; if any env var name in `bridge/bridge.php` differs, share those 3 names and I'll update them.
+</USER_REQUEST>
+<ADDITIONAL_METADATA>
+The current local time is: 2026-12-14T19:41:25+05:30.
+
+The user's current state is as follows:
+Active Document: user is viewing tab agent-tab-10 (https://gemini.google.com/u/0/app/1f34f2c37a7b4c08, "Comprehensive Security, Error Handling, and Idempotency Overhaul for WhatsApp Module SUMMARY: - **Stored XSS Remediation & CSP**: Completely removed ` - Google Gemini") (LANGUAGE_UNSPECIFIED)
+</ADDITIONAL_METADATA>

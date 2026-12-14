@@ -99,12 +99,14 @@ class JobRunner:
         config: WorkerConfig | None = None,
         clock: Callable[[], datetime] = _utc_now,
         sleep: Callable[[float], None] = time.sleep,
+        on_terminal_failure: Callable[[JobExecutionResult], None] | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._registry = registry
         self._config = config if config is not None else WorkerConfig()
         self._clock = clock
         self._sleep = sleep
+        self._on_terminal_failure = on_terminal_failure
 
     def _now(self) -> datetime:
         current = self._clock()
@@ -224,6 +226,11 @@ class JobRunner:
                     self._config.max_attempts,
                     delay,
                     error_message,
+                    extra={
+                        "job_id": str(job.id),
+                        "clinic_id": str(job.clinic_id) if job.clinic_id else None,
+                        "job_type": job.type,
+                    },
                 )
             else:
                 next_run_at = None
@@ -235,10 +242,15 @@ class JobRunner:
                     job.type,
                     job.attempts,
                     error_message,
+                    extra={
+                        "job_id": str(job.id),
+                        "clinic_id": str(job.clinic_id) if job.clinic_id else None,
+                        "job_type": job.type,
+                    },
                 )
 
             session.commit()
-            return JobExecutionResult(
+            result = JobExecutionResult(
                 job_id=job.id,
                 clinic_id=job.clinic_id,
                 job_type=job.type,
@@ -247,6 +259,16 @@ class JobRunner:
                 next_run_at=next_run_at,
                 last_error=job.last_error,
             )
+
+        if final_status == JobStatus.FAILED and self._on_terminal_failure is not None:
+            try:
+                self._on_terminal_failure(result)
+            except Exception:
+                logger.exception(
+                    "Terminal failure callback raised an error for job %s", result.job_id
+                )
+
+        return result
 
     def run_once(self) -> JobExecutionResult | None:
         """Claim and process at most one due job."""

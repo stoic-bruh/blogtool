@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 from app.admin.router import get_db_session
 from app.db.models import Clinic, Post, PostStatus
 from app.db.repositories import NotificationRepository, PostRepository
+from app.rate_limit import enforce_preview_rate_limit, enforce_webhook_rate_limit
 from whatsapp.client import WhatsAppAPIError, WhatsAppClient, build_whatsapp_client_from_env
 from whatsapp.preview import (
     PreviewTokenError,
@@ -152,7 +153,10 @@ def verify_whatsapp_webhook(
     return PlainTextResponse(content=hub_challenge, status_code=200)
 
 
-@router.post("/webhooks/whatsapp")
+@router.post(
+    "/webhooks/whatsapp",
+    dependencies=[Depends(enforce_webhook_rate_limit)],
+)
 async def receive_whatsapp_webhook(
     request: Request,
     session: Annotated[Session, Depends(get_db_session)],
@@ -240,7 +244,11 @@ async def receive_whatsapp_webhook(
     return {"status": last_status}
 
 
-@router.get("/preview/{token}", response_class=HTMLResponse)
+@router.get(
+    "/preview/{token}",
+    response_class=HTMLResponse,
+    dependencies=[Depends(enforce_preview_rate_limit)],
+)
 def render_post_preview(
     token: str,
     request: Request,

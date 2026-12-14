@@ -1,7 +1,7 @@
 # PROJECT_STATE.md
 
-**Current Milestone:** Task 14 (WhatsApp) Complete *(Task 17 Hardening-lite remaining)*
-**Verification Status:** All checks passing — `pytest` (110 passed, 2 skipped live tests gated by `RUN_LIVE_TESTS=1` + API credentials), `ruff check`, `ruff format --check`, and strict `mypy` (71 source files).
+**Current Milestone:** All 17 Tasks Complete (Task 17 Hardening-lite Verified)
+**Verification Status:** All checks passing — `pytest` (115 passed, 2 skipped live tests gated by `RUN_LIVE_TESTS=1`), `.\scripts\e2e.ps1` (offline E2E passing against real PHP 8.6 bridge), `ruff check`, `ruff format --check`, and strict `mypy` (76 source files).
 
 ---
 
@@ -23,6 +23,7 @@
 - **Task 14 — WhatsApp:** Implemented Meta WhatsApp Cloud API v21.0 client (`whatsapp/client.py`, `config/whatsapp.yaml`), HMAC-signed 48h preview tokens & HTML preview route (`whatsapp/preview.py`, `templates/preview.html`, `GET /preview/{token}` with `Content-Security-Policy`), consent-enforced & idempotent worker handlers (`whatsapp/worker.py`: `send_post_preview`, `send_publish_confirmation`, `send_publish_failure_alert`, `send_admin_alert`), and `X-Hub-Signature-256`-verified webhook (`whatsapp/webhook.py`: `GET`/`POST /webhooks/whatsapp`) with 300s timestamp window, sender-phone + consent checks, row-locked `HOLD:<clinic_id>:<post_id>` handling (`ON_HOLD`), and WhatsApp test suite (`tests/test_whatsapp.py`).
 - **Task 15 — Scheduler:** Implemented timezone-aware monthly slot calculation (`scheduling/slots.py`, defaulting to `Asia/Kolkata`) and chained pipeline workers (`scheduling/worker.py`, `scheduling/__init__.py`): `plan_month` -> `draft_post` (72h lead time) -> `verify_post` -> `SCHEDULED` + `send_post_preview` (24h lead time) + `publish_post` (or `HELD_FOR_REVIEW` + `send_admin_alert` on gate failure), plus automatic next-month `plan_month` enqueueing and paused-clinic skipping, verified by a simulated-clock full-month test (`tests/test_scheduler.py`).
 - **Task 16 — Admin Pages:** Implemented server-rendered FastAPI + Jinja2 Admin UI (`app/admin/`, `app/main.py`) with env-configured login (`ADMIN_USERNAME`, `ADMIN_PASSWORD`, `ADMIN_SESSION_SECRET`), HMAC-signed HttpOnly session cookies, CSRF protection, clinic onboarding/editing/pause-resume, monthly plan view, post list & detail (scorecard, preview, pre-publish edit with `admin_edit` version snapshot, hold/release, regenerate), logs/notifications/per-clinic AI cost view, and `run-now` job scheduling (`tests/test_admin.py`).
+- **Task 17 — Hardening-lite:** Implemented structured JSON logging (`app/logging_config.py`), in-memory sliding-window rate limiting on `/webhooks/whatsapp` and `/preview/{token}` (`app/rate_limit.py`, `whatsapp/webhook.py`), admin WhatsApp error alerting for unhandled HTTP exceptions and terminal job failures (`app/alerts.py`, `app/main.py`, `workers/runner.py`), PostgreSQL backup scripts (`scripts/backup_db.sh`, `scripts/backup_db.ps1`), documentation (`README.md`, `docs/RUNBOOK.md`), and offline end-to-end verification (`tests/test_hardening.py`, `tests/test_e2e_offline.py`, `scripts/e2e.ps1`).
 
 ---
 
@@ -213,11 +214,11 @@
 
 - **Calibrated pgvector Duplicate Threshold (`0.60`):** Measured cosine similarity under `FakeEmbeddingProvider` on realistic clinic near-duplicates (`0.6647`–`0.7153`) vs. distinct topics (`0.0772`–`0.0927`) and configured `duplicate_detection.similarity_threshold: 0.60` in `config/models.yaml`.
 - **Two-Stage Duplicate Enforcement:** Semantic duplicate checks run during `generate_keyword_plan` (skipping near-duplicates) and via `assert_not_duplicate_before_drafting` (raising `DuplicateTopicError`) before article drafting, always scoped by `clinic_id`.
-- **Strict Quality Gates:** All changes pass `pytest` (110 passed, 2 skipped live tests), `ruff check`, `ruff format --check`, and strict `mypy`.
+- **Strict Quality Gates:** All changes pass `pytest` (115 passed, 2 skipped live tests), `.\scripts\e2e.ps1` (offline E2E passing), `ruff check`, `ruff format --check`, and strict `mypy`.
 
 ---
 
 ## Known Issues & Unfinished Work
 
 - **Known Issue:** `scripts/migrate.ps1` sets `$ErrorActionPreference = "Stop"`, causing PowerShell to throw a `NativeCommandError` when Alembic writes `INFO` logs to `stderr`. Workaround: run `uv run alembic upgrade head` directly.
-- **Unfinished:** Hardening-lite (`T17`).
+- **Unfinished:** None — all 17 tasks in `docs/BUILD_PLAN.md` are complete.
