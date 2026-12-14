@@ -3,7 +3,8 @@ from __future__ import annotations
 from fastapi import FastAPI
 from pydantic import BaseModel
 
-from app.admin import router as admin_router
+from app.admin.router import router as admin_router
+from whatsapp.webhook import router as whatsapp_router
 
 
 class HealthResponse(BaseModel):
@@ -15,16 +16,11 @@ def health() -> HealthResponse:
 
 
 def create_app() -> FastAPI:
-    application = FastAPI(title="Clinic Blog Service")
-    application.add_api_route(
-        "/health",
-        health,
-        methods=["GET"],
-        response_model=HealthResponse,
-        tags=["health"],
-    )
+    application = FastAPI(title="Autonomous Clinic Blog Service")
+    application.add_api_route("/health", health, methods=["GET"], response_model=HealthResponse)
     application.include_router(admin_router)
+    application.include_router(whatsapp_router)
     return application
 
 
-app: FastAPI = create_app()
+app = create_app()

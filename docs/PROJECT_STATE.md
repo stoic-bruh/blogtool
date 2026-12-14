@@ -1,7 +1,7 @@
 # PROJECT_STATE.md
 
-**Current Milestone:** Task 16 (Admin Pages) Complete *(Task 14 WhatsApp & Task 17 Hardening-lite remaining)*
-**Verification Status:** All checks passing — `pytest` (103 passed, 1 skipped live `@pytest.mark.e2e` test gated by `RUN_LIVE_TESTS=1` + `OPENAI_API_KEY`), `ruff check`, `ruff format --check`, and strict `mypy` (66 source files).
+**Current Milestone:** Task 14 (WhatsApp) Complete *(Task 17 Hardening-lite remaining)*
+**Verification Status:** All checks passing — `pytest` (110 passed, 2 skipped live tests gated by `RUN_LIVE_TESTS=1` + API credentials), `ruff check`, `ruff format --check`, and strict `mypy` (71 source files).
 
 ---
 
@@ -20,6 +20,7 @@
 - **Task 11 — Quality Test Harness:** Implemented `eval run --n 10` (`eval/cli.py`, `eval/runner.py`, `eval/__main__.py`) seeding sample physiotherapy and dental clinics with approved sources, running `generate_article_draft` + `verify_and_gate_article`, generating a no-source single-prompt baseline, rendering side-by-side HTML previews with verification scorecards, and writing a blind `review_scores.csv` + `blind_key.json` + `summary.json`.
 - **Task 12 — Publisher Interface & cPanel Bridge:** Implemented `Publisher` protocol and HMAC-SHA256 `BridgePublisher` (`publish/publisher.py`, `publish/__init__.py`) plus standalone PHP 8.6-compatible bridge (`bridge/bridge.php`, `bridge/template.html`) with canonical request signing (`METHOD\nPATH\nTIMESTAMP\nNONCE\n` + body), 5-minute timestamp drift, nonce replay protection, `CLINIC_BRIDGE_CLINIC_ID` tenant check, out-of-docroot secret/state files, slug validation, allowlist HTML sanitization (`rel="noopener noreferrer"`), JSON-LD (`BlogPosting` + `FAQPage`), `/blog/index.html`, `/blog/sitemap.xml`, and `publish`/`update`/`unpublish`/`verify` actions.
 - **Task 13 — Publish Worker & Verification:** Implemented scheduled publish job (`publish/worker.py`, `publish/__init__.py`) with row-locked eligibility checks (`SCHEDULED`/`PREVIEW_SENT`, not held, clinic not paused), SSRF-safe & size-bounded live-page verification (`verify_live_page` following up to 5 validated redirects, HTTP 200, `<head><title>` + `<link rel="canonical">` check), `PUBLISHED` transition + confirmation queueing, and 3-attempt custom retry schedule (`5m`, `30m`, `2h`) culminating in `FAILED` + failure alert.
+- **Task 14 — WhatsApp:** Implemented Meta WhatsApp Cloud API v21.0 client (`whatsapp/client.py`, `config/whatsapp.yaml`), HMAC-signed 48h preview tokens & HTML preview route (`whatsapp/preview.py`, `templates/preview.html`, `GET /preview/{token}` with `Content-Security-Policy`), consent-enforced & idempotent worker handlers (`whatsapp/worker.py`: `send_post_preview`, `send_publish_confirmation`, `send_publish_failure_alert`, `send_admin_alert`), and `X-Hub-Signature-256`-verified webhook (`whatsapp/webhook.py`: `GET`/`POST /webhooks/whatsapp`) with 300s timestamp window, sender-phone + consent checks, row-locked `HOLD:<clinic_id>:<post_id>` handling (`ON_HOLD`), and WhatsApp test suite (`tests/test_whatsapp.py`).
 - **Task 15 — Scheduler:** Implemented timezone-aware monthly slot calculation (`scheduling/slots.py`, defaulting to `Asia/Kolkata`) and chained pipeline workers (`scheduling/worker.py`, `scheduling/__init__.py`): `plan_month` -> `draft_post` (72h lead time) -> `verify_post` -> `SCHEDULED` + `send_post_preview` (24h lead time) + `publish_post` (or `HELD_FOR_REVIEW` + `send_admin_alert` on gate failure), plus automatic next-month `plan_month` enqueueing and paused-clinic skipping, verified by a simulated-clock full-month test (`tests/test_scheduler.py`).
 - **Task 16 — Admin Pages:** Implemented server-rendered FastAPI + Jinja2 Admin UI (`app/admin/`, `app/main.py`) with env-configured login (`ADMIN_USERNAME`, `ADMIN_PASSWORD`, `ADMIN_SESSION_SECRET`), HMAC-signed HttpOnly session cookies, CSRF protection, clinic onboarding/editing/pause-resume, monthly plan view, post list & detail (scorecard, preview, pre-publish edit with `admin_edit` version snapshot, hold/release, regenerate), logs/notifications/per-clinic AI cost view, and `run-now` job scheduling (`tests/test_admin.py`).
 
@@ -105,13 +106,22 @@
 │   ├── test_scheduler.py       # 8 tests (Task 15)
 │   ├── test_sources.py         # 13 tests (Task 6)
 │   ├── test_verify.py          # 7 tests (Task 10)
-│   └── ...                     # 14 tests (Tasks 1–3; 104 tests total)
+│   ├── test_whatsapp.py        # 7 tests + 1 gated live test (Task 14)
+│   └── ...                     # 14 tests (Tasks 1–3; 112 tests total)
+├── templates/
+│   └── preview.html
 ├── verify/
 │   ├── __init__.py
 │   ├── prompts.py
 │   ├── rules.py
 │   ├── schemas.py
 │   └── verifier.py
+├── whatsapp/
+│   ├── __init__.py
+│   ├── client.py
+│   ├── preview.py
+│   ├── webhook.py
+│   └── worker.py
 └── workers/
     ├── __init__.py
     ├── registry.py
@@ -187,7 +197,8 @@
 - **LLM & Embeddings Providers:** `OPENAI_API_KEY`, `GEMINI_API_KEY`
 - **DataForSEO:** `DATAFORSEO_LOGIN`, `DATAFORSEO_PASSWORD`
 - **Admin UI:** `ADMIN_USERNAME`, `ADMIN_PASSWORD`, `ADMIN_SESSION_SECRET`
-- **Test-Only:** `TEST_DATABASE_URL`, `CI`, `ALLOW_DB_SKIP`
+- **WhatsApp:** `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_VERIFY_TOKEN`, `WHATSAPP_APP_SECRET`, `PREVIEW_SIGNING_SECRET`, `APP_BASE_URL`, `ADMIN_WHATSAPP_PHONE`
+- **Test-Only:** `TEST_DATABASE_URL`, `CI`, `ALLOW_DB_SKIP`, `RUN_LIVE_TESTS`
 
 ---
 
@@ -202,11 +213,11 @@
 
 - **Calibrated pgvector Duplicate Threshold (`0.60`):** Measured cosine similarity under `FakeEmbeddingProvider` on realistic clinic near-duplicates (`0.6647`–`0.7153`) vs. distinct topics (`0.0772`–`0.0927`) and configured `duplicate_detection.similarity_threshold: 0.60` in `config/models.yaml`.
 - **Two-Stage Duplicate Enforcement:** Semantic duplicate checks run during `generate_keyword_plan` (skipping near-duplicates) and via `assert_not_duplicate_before_drafting` (raising `DuplicateTopicError`) before article drafting, always scoped by `clinic_id`.
-- **Strict Quality Gates:** All changes pass `pytest` (103 passed, 1 skipped live `@pytest.mark.e2e` test), `ruff check`, `ruff format --check`, and strict `mypy`.
+- **Strict Quality Gates:** All changes pass `pytest` (110 passed, 2 skipped live tests), `ruff check`, `ruff format --check`, and strict `mypy`.
 
 ---
 
 ## Known Issues & Unfinished Work
 
 - **Known Issue:** `scripts/migrate.ps1` sets `$ErrorActionPreference = "Stop"`, causing PowerShell to throw a `NativeCommandError` when Alembic writes `INFO` logs to `stderr`. Workaround: run `uv run alembic upgrade head` directly.
-- **Unfinished:** WhatsApp preview/HOLD (`T14`) and Hardening-lite (`T17`).
+- **Unfinished:** Hardening-lite (`T17`).

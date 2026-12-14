@@ -1,0 +1,1 @@
+Saved from Writer Gemini chat (T14) via user paste. See config/whatsapp.yaml, templates/preview.html, whatsapp/*, app/main.py, tests/test_whatsapp.py.

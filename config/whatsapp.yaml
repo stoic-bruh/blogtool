@@ -1,0 +1,7 @@
+graph_api_version: "v21.0"
+language_code: "en_US"
+templates:
+  preview: "clinic_post_preview"
+  confirmation: "clinic_post_published"
+  failure_alert: "clinic_publish_failure"
+  admin_alert: "clinic_admin_alert"

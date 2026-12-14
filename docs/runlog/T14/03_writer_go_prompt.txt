@@ -1,0 +1,31 @@
+Here are the exact answers and codebase contracts for Task 14:
+
+1. **Meta WhatsApp Cloud API specifics:**
+   - Use Graph API `v21.0` (`https://graph.facebook.com/v21.0/{phone_number_id}/messages`).
+   - Outbound messages use `type: "template"` with `template: {name, language: {code}, components: [...]}` (body parameters + quick-reply button `payload` carrying `HOLD:<clinic_id>:<post_id>`).
+   - Incoming `POST` webhook: verify `X-Hub-Signature-256` (`sha256=<hex>`) against raw request bytes using `WHATSAPP_APP_SECRET` and `hmac.compare_digest`. Parse `messages[0]`: support both `type == "button"` (`button.payload`) and `type == "interactive"` (`interactive.button_reply.id`).
+   - Post-HOLD confirmation reply: send a free-form text message (`type: "text"`) to the sender inside the 24h window.
+
+2. **Config, Dependencies & App Wiring:**
+   - Put template names, language code, and Graph API version in `config/whatsapp.yaml`.
+   - `jinja2` and `python-multipart` are already installed in `pyproject.toml` — do NOT modify `pyproject.toml`.
+   - `app/main.py` already mounts `app.admin.router`. Keep `create_app()` working without any WhatsApp env vars set (`test_health.py` and `test_admin.py` must continue to pass).
+   - For FastAPI DB dependencies, use `get_db_session` from `app.admin.router` (with `Annotated[Session, Depends(get_db_session)]` so `ruff` `B008` passes and `app.state.session_factory` works cleanly).
+
+3. **Env Vars & Preview Expiry:**
+   - Env vars: `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_APP_SECRET`, `WHATSAPP_VERIFY_TOKEN`, `ADMIN_WHATSAPP_PHONE`, `PREVIEW_SIGNING_SECRET`, `APP_BASE_URL`.
+   - Preview link `/preview/<token>` expires in 48 hours (`48 * 3600` seconds), signed with `PREVIEW_SIGNING_SECRET` (HMAC-SHA256).
+
+4. **Exact Existing DB & Worker Contracts:**
+   - `PostStatus` (`app/db/models.py`): `SCHEDULED -> {PREVIEW_SENT, ON_HOLD, FAILED}`, `PREVIEW_SENT -> {ON_HOLD, PUBLISHING, FAILED}`, `APPROVED -> {SCHEDULED, PREVIEW_SENT, FAILED}`.
+   - `PostRepository(session).transition_status(clinic_id, post_id, PostStatus.ON_HOLD)` (handle already-`ON_HOLD` idempotently; reject/ignore if already `PUBLISHED`).
+   - `Clinic` (`app/db/models.py`): `whatsapp_number`, `whatsapp_consent`, `whatsapp_consent_at`. Send clinic messages ONLY when `clinic.whatsapp_consent is True` and `clinic.whatsapp_number` is non-empty.
+   - `NotificationRepository(session).create(clinic_id, *, post_id, notification_type, status="queued", provider_message_id=None)` (`Notification.type`, not `notification_type` on the ORM).
+   - `Job.type` (not `job_type`). Existing job types queued by `scheduling/worker.py` and `publish/worker.py`:
+     - `send_post_preview` (`payload={"post_id": str(post_id), ...}`)
+     - `send_publish_confirmation` (`payload={"post_id": str(post_id), "public_url": ...}`)
+     - `send_publish_failure_alert` (`payload={"post_id": str(post_id), "error": ...}`)
+     - `send_admin_alert` (`payload={"post_id": str(post_id), "reason": ..., "flags": ...}`)
+   - Gate the live Meta test-number test with `@pytest.mark.e2e` and `RUN_LIVE_TESTS=1`; default `pytest` tests use `FakeWhatsAppClient` and FastAPI `TestClient`.
+
+Approved. Now write the tests and the code, following the output format exactly. Every file complete, path on its own line above each code block, then the commands to run.

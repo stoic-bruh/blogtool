@@ -1,0 +1,33 @@
+﻿Here are the security/code review findings for Task 14 plus 2 mypy errors in whatsapp/preview.py. Please fix ALL High, Medium, and Low findings WITHOUT adding any new dependencies to pyproject.toml:
+
+1. **Stored XSS in 	emplates/preview.html & whatsapp/webhook.py**:
+   - Post has sections (list[dict] with h2/heading and ody_markdown/ody), meta_description, and summary (no ody_html column).
+   - Remove | safe completely from 	emplates/preview.html and render sections (and summary) using Jinja2's default auto-escaping!
+   - Set Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none' on the /preview/{token} TemplateResponse.
+2. **JobHandler signature mismatch (whatsapp/worker.py)**:
+   - Import JobHandler from workers.registry (Callable[[Session, Job], None]) and Job from pp.db.models.
+   - Update all four handler factories (make_send_post_preview_handler, make_send_publish_confirmation_handler, make_send_publish_failure_alert_handler, make_send_admin_alert_handler) to return (session: Session, job: Job) -> None, reading job.clinic_id (guarding if clinic_id is None: raise ValueError(...)) and job.payload, and remove all # type: ignore[arg-type].
+3. **Sender authorization, consent, timestamp & race condition (whatsapp/webhook.py)**:
+   - Iterate over ALL entry -> changes -> value.messages items (don't drop batched messages).
+   - If message.get("timestamp") is present, reject/ignore stale messages older than 300s (or >60s in future).
+   - Load Clinic by clinic_id, verify clinic.whatsapp_consent is True and compare normalized digits (e.sub(r"\D", "", ...)) of message.get("from") against clinic.whatsapp_number before transitioning or replying.
+   - Lock Post with .with_for_update() (select(Post).where(Post.clinic_id == clinic_id, Post.id == post_id).with_for_update()).
+   - Only transition and send client.send_text(...) if post.status != PostStatus.ON_HOLD.value (and != PostStatus.PUBLISHED.value); catch WhatsAppAPIError around client.send_text(...) so a Meta API failure doesn't return 500 after ON_HOLD is committed.
+4. **Idempotent worker retries & pre-send status check (whatsapp/worker.py)**:
+   - In make_send_post_preview_handler, check if post.status not in {PostStatus.APPROVED.value, PostStatus.SCHEDULED.value}: return BEFORE calling wa_client.send_preview(...).
+   - In all 4 handlers, check if a Notification with status == "sent" already exists for (clinic_id, post_id, notification_type) before sending, so retries never send duplicates.
+   - Replace ssert statements with explicit if clinic is None or not clinic.whatsapp_number: return.
+   - Use actual Post attributes directly (post.meta_description, post.summary, post.sections).
+5. **Preview token & URL validation (whatsapp/preview.py)**:
+   - Fix the 2 mypy errors (str | None on ase_url and secret).
+   - Validate 	tl_seconds > 0, include "purpose": "post_preview" in token payload and verify it in erify_preview_token.
+   - In uild_preview_url, raise PreviewTokenError if esolved_base is empty or does not start with https://.
+6. **Client validation & error sanitization (whatsapp/client.py)**:
+   - Validate recipient 	o (E.164 / digits) and sanitize/truncate template parameters (strip \r\n\t, collapse >4 spaces).
+   - Extract only Meta's structured error.code and error.message (or bounded fallback) in WhatsAppAPIError.
+7. **Tests (	ests/test_whatsapp.py)**:
+   - Update worker tests for (session, job) signature and add a JobRegistry + JobRunner integration test!
+   - Assert len(fake_client.sent_messages) and Notification count do NOT increase on duplicate HOLD webhook delivery.
+   - Add tests for: unauthorized sender HOLD rejection, stale webhook timestamp rejection, and XSS auto-escaping + CSP header on /preview/{token}.
+
+Return ONLY the updated full files (	emplates/preview.html, whatsapp/client.py, whatsapp/preview.py, whatsapp/webhook.py, whatsapp/worker.py, 	ests/test_whatsapp.py), each in its own code block with its path on its own line above it, following the output format exactly.

@@ -1,0 +1,20 @@
+High Severity
+1. Stored XSS in templates/preview.html ({{ body_html | safe }}) and whatsapp/webhook.py (render_post_preview)
+2. JobHandler signature mismatch in whatsapp/worker.py (uses (session, clinic_id, payload) with # type: ignore[arg-type] instead of JobRegistry's (session, job))
+3. Missing sender authorization and consent check on HOLD webhook in whatsapp/webhook.py
+4. HOLD race condition (missing .with_for_update() lock) in whatsapp/webhook.py
+
+Medium Severity
+5. No webhook timestamp validation or message deduplication (duplicate send_text on retry) in whatsapp/webhook.py
+6. Non-idempotent worker retries in whatsapp/worker.py (missing Notification check before send)
+7. Preview worker sends previews for already-held or published posts before checking status
+8. Webhook drops batched messages (_extract_first_message only reads index 0)
+9. Unhandled WhatsAppAPIError inside webhook handler
+10. build_preview_url allows empty/non-https APP_BASE_URL; create_preview_token lacks ttl_seconds > 0 and purpose claim (plus 2 mypy str|None errors)
+11. Test gaps in tests/test_whatsapp.py (JobRunner integration, idempotency assertions, XSS/CSP, unauthorized sender)
+
+Low Severity
+12. Runtime assert used for type narrowing in whatsapp/worker.py
+13. Missing phone/template param validation in whatsapp/client.py
+14. Raw API error body embedded in WhatsAppAPIError
+15. Defensive getattr fallbacks on Post attributes in whatsapp/webhook.py & whatsapp/worker.py
