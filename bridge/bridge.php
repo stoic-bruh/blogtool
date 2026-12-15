@@ -50,6 +50,16 @@ function get_expected_clinic_id(): ?string
     return null;
 }
 
+function should_preserve_index(): bool
+{
+    $raw = getenv('CLINIC_BRIDGE_PRESERVE_INDEX');
+    if (!is_string($raw)) {
+        return false;
+    }
+    $normalized = strtolower(trim($raw));
+    return $normalized === '1' || $normalized === 'true';
+}
+
 function get_docroot(): string
 {
     $envRoot = getenv('CLINIC_BRIDGE_DOCROOT');
@@ -433,6 +443,16 @@ function sanitize_branding_fragment(string $html, bool $allowHeadTags): string
     return $out;
 }
 
+function sanitize_body_class(string $rawClass): string
+{
+    $cleaned = preg_replace('/[^a-zA-Z0-9 _:\\/-]+/', '', $rawClass);
+    if (!is_string($cleaned)) {
+        return '';
+    }
+    $collapsed = preg_replace('/\s+/', ' ', trim($cleaned));
+    return is_string($collapsed) ? $collapsed : '';
+}
+
 function sanitize_branding(mixed $rawBranding): array
 {
     $result = [
@@ -440,6 +460,7 @@ function sanitize_branding(mixed $rawBranding): array
         'header_html' => '',
         'footer_html' => '',
         'brand_color' => DEFAULT_BRAND_COLOR,
+        'body_class' => '',
     ];
     if (!is_array($rawBranding)) {
         return $result;
@@ -459,8 +480,54 @@ function sanitize_branding(mixed $rawBranding): array
     if (isset($rawBranding['footer_html']) && is_string($rawBranding['footer_html'])) {
         $result['footer_html'] = sanitize_branding_fragment($rawBranding['footer_html'], false);
     }
+    if (isset($rawBranding['body_class']) && is_string($rawBranding['body_class'])) {
+        $result['body_class'] = sanitize_body_class($rawBranding['body_class']);
+    }
 
     return $result;
+}
+
+function build_faq_html(array $faqs): string
+{
+    $items = [];
+    foreach ($faqs as $item) {
+        if (!is_array($item)) {
+            continue;
+        }
+        $q = trim((string)($item['question'] ?? ''));
+        $a = trim((string)($item['answer'] ?? ''));
+        if ($q === '' || $a === '') {
+            continue;
+        }
+        $safeQ = htmlspecialchars($q, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+        $safeA = htmlspecialchars($a, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+        $items[] = "      <details class=\"bt-faq-accordion\">\n"
+            . "        <summary>{$safeQ}</summary>\n"
+            . "        <div class=\"bt-faq-answer\"><p>{$safeA}</p></div>\n"
+            . "      </details>";
+    }
+    if (count($items) === 0) {
+        return '';
+    }
+    return "<section class=\"bt-faq-section\">\n"
+        . "      <h2>Frequently Asked Questions</h2>\n"
+        . implode("\n", $items)
+        . "\n    </section>";
+}
+
+function compute_reading_time(string $cleanBodyHtml): string
+{
+    $plain = trim(strip_tags($cleanBodyHtml));
+    $words = $plain === '' ? 0 : str_word_count($plain);
+    $minutes = max(1, (int)ceil($words / 200));
+    return $minutes . ' min read';
+}
+
+function format_published_date(string $publishedAt, int $fallbackTs): string
+{
+    $parsed = strtotime($publishedAt);
+    $ts = ($parsed !== false) ? $parsed : $fallbackTs;
+    return gmdate('M j, Y', $ts);
 }
 
 function encode_json_ld(array $data): string
@@ -645,7 +712,8 @@ function save_manifest_and_feeds_unlocked(
     string $resolvedStateDir,
     string $resolvedBlogDir,
     array $entries,
-    string $baseUrl
+    string $baseUrl,
+    ?array $branding = null
 ): void {
     $manifestPath = $resolvedStateDir . DIRECTORY_SEPARATOR . '.posts_manifest.json';
     ksort($entries);
@@ -655,7 +723,19 @@ function save_manifest_and_feeds_unlocked(
     }
     atomic_write_file($manifestPath, $encodedManifest);
 
-    $itemsHtml = [];
+    $preserveIndex = should_preserve_index();
+    $indexPath = $resolvedBlogDir . DIRECTORY_SEPARATOR . 'index.html';
+    $sitemapPath = $resolvedBlogDir . DIRECTORY_SEPARATOR . 'sitemap.xml';
+
+    $brand = $branding ?? [
+        'head_assets_html' => '',
+        'header_html' => '',
+        'footer_html' => '',
+        'brand_color' => DEFAULT_BRAND_COLOR,
+        'body_class' => '',
+    ];
+
+    $cardsHtml = [];
     $sitemapUrls = [];
     foreach ($entries as $slug => $meta) {
         if (!is_array($meta)) {
@@ -664,20 +744,58 @@ function save_manifest_and_feeds_unlocked(
         $title = htmlspecialchars((string)($meta['title'] ?? $slug), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
         $desc = htmlspecialchars((string)($meta['description'] ?? ''), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
         $url = htmlspecialchars((string)($meta['url'] ?? ($baseUrl . '/blog/' . $slug . '/index.html')), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
-        $itemsHtml[] = "      <li><a href=\"{$url}\">{$title}</a><p>{$desc}</p></li>";
+        $cardsHtml[] = "      <article class=\"bt-card\">\n"
+            . "        <h2><a href=\"{$url}\">{$title}</a></h2>\n"
+            . "        <p>{$desc}</p>\n"
+            . "        <a class=\"bt-card-link\" href=\"{$url}\">Read article &rarr;</a>\n"
+            . "      </article>";
 
         $sitemapUrls[] = "  <url>\n    <loc>{$url}</loc>\n  </url>";
     }
 
-    $indexHtml = "<!doctype html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <title>Clinic Blog</title>\n</head>\n<body>\n  <main>\n    <h1>Clinic Blog</h1>\n    <ul>\n"
-        . implode("\n", $itemsHtml)
-        . "\n    </ul>\n  </main>\n</body>\n</html>\n";
-    atomic_write_file($resolvedBlogDir . DIRECTORY_SEPARATOR . 'index.html', $indexHtml);
+    if (!$preserveIndex || !is_file($indexPath)) {
+        $safeColor = htmlspecialchars((string)$brand['brand_color'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+        $safeBodyClass = htmlspecialchars((string)$brand['body_class'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+        $headAssets = (string)$brand['head_assets_html'];
+        $headerHtml = (string)$brand['header_html'];
+        $footerHtml = (string)$brand['footer_html'];
 
-    $sitemapXml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n"
-        . implode("\n", $sitemapUrls)
-        . "\n</urlset>\n";
-    atomic_write_file($resolvedBlogDir . DIRECTORY_SEPARATOR . 'sitemap.xml', $sitemapXml);
+        $indexHtml = "<!doctype html>\n<html lang=\"en\">\n<head>\n"
+            . "  <meta charset=\"utf-8\">\n"
+            . "  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
+            . "  <title>Clinic Blog</title>\n"
+            . "  {$headAssets}\n"
+            . "  <style>\n"
+            . "    :root { --clinic-brand-color: {$safeColor}; }\n"
+            . "    main.bt-index-main { max-width: 1120px; margin: 0 auto; padding: 96px 24px 72px; color: inherit; }\n"
+            . "    main.bt-index-main h1 { font-size: 2.25rem; margin-bottom: 2rem; color: inherit; }\n"
+            . "    .bt-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 1.5rem; }\n"
+            . "    .bt-card { border: 1px solid rgba(128, 128, 128, 0.2); border-radius: 12px; padding: 1.5rem; display: flex; flex-direction: column; justify-content: space-between; }\n"
+            . "    .bt-card h2 { font-size: 1.25rem; margin: 0 0 0.75rem; line-height: 1.35; }\n"
+            . "    .bt-card h2 a { color: inherit; text-decoration: none; }\n"
+            . "    .bt-card h2 a:hover { color: var(--clinic-brand-color); }\n"
+            . "    .bt-card p { opacity: 0.85; line-height: 1.6; margin: 0 0 1rem; }\n"
+            . "    .bt-card-link { color: var(--clinic-brand-color); font-weight: 600; text-decoration: none; }\n"
+            . "  </style>\n"
+            . "</head>\n<body class=\"{$safeBodyClass}\">\n"
+            . "  {$headerHtml}\n"
+            . "  <main class=\"bt-index-main\">\n"
+            . "    <h1>Clinic Blog</h1>\n"
+            . "    <div class=\"bt-grid\">\n"
+            . implode("\n", $cardsHtml)
+            . "\n    </div>\n"
+            . "  </main>\n"
+            . "  {$footerHtml}\n"
+            . "</body>\n</html>\n";
+        atomic_write_file($indexPath, $indexHtml);
+    }
+
+    if (!$preserveIndex || !is_file($sitemapPath)) {
+        $sitemapXml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n"
+            . implode("\n", $sitemapUrls)
+            . "\n</urlset>\n";
+        atomic_write_file($sitemapPath, $sitemapXml);
+    }
 }
 
 function delete_directory_recursive(string $dir): void
@@ -859,6 +977,9 @@ if (!is_dir($postDir) && !mkdir($postDir, 0755, true) && !is_dir($postDir)) {
 }
 
 $cleanBodyHtml = sanitize_html($bodyHtmlRaw);
+$faqHtml = build_faq_html($faqs);
+$readingTime = compute_reading_time($cleanBodyHtml);
+$publishedDate = format_published_date($publishedAt, $now);
 $jsonLdHtml = build_json_ld(
     $title,
     $metaDescription,
@@ -873,11 +994,16 @@ $rendered = strtr($template, [
     '{{META_DESCRIPTION}}' => htmlspecialchars($metaDescription, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'),
     '{{CANONICAL_URL}}' => htmlspecialchars($canonicalUrl, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'),
     '{{BODY_HTML}}' => $cleanBodyHtml,
+    '{{FAQ_HTML}}' => $faqHtml,
+    '{{AUTHOR_NAME}}' => htmlspecialchars($authorName, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'),
+    '{{PUBLISHED_DATE}}' => htmlspecialchars($publishedDate, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'),
+    '{{READING_TIME}}' => htmlspecialchars($readingTime, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'),
     '{{JSON_LD}}' => $jsonLdHtml,
     '{{HEAD_ASSETS}}' => $branding['head_assets_html'],
     '{{HEADER_HTML}}' => $branding['header_html'],
     '{{FOOTER_HTML}}' => $branding['footer_html'],
     '{{BRAND_COLOR}}' => htmlspecialchars($branding['brand_color'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'),
+    '{{BODY_CLASS}}' => htmlspecialchars($branding['body_class'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'),
 ]);
 
 atomic_write_file($postIndexPath, $rendered);
@@ -891,7 +1017,7 @@ try {
         'description' => $metaDescription,
         'url' => $publicUrl,
     ];
-    save_manifest_and_feeds_unlocked($resolvedStateDir, $resolvedBlogDir, $entries, $baseUrl);
+    save_manifest_and_feeds_unlocked($resolvedStateDir, $resolvedBlogDir, $entries, $baseUrl, $branding);
 } finally {
     release_manifest_lock($lockHandle);
 }

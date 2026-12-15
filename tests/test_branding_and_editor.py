@@ -24,7 +24,7 @@ from app.branding import (
 from app.db.models import Clinic
 from app.db.session import create_db_engine, create_session_factory
 from app.main import create_app
-from publish.publisher import BridgePublisher, PublishPayload
+from publish.publisher import BridgePublisher, FaqEntry, PublishPayload
 from publish.worker import _render_sections_to_html
 
 TEST_DB_URL = os.getenv("TEST_DATABASE_URL") or os.getenv("DATABASE_URL")
@@ -53,7 +53,7 @@ def test_parse_branding_from_html_rewrites_urls_strips_scripts_and_extracts_colo
         <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter">
         <style>body { font-family: Inter, sans-serif; }</style>
       </head>
-      <body>
+      <body class="dark bg-slate-950 text-white&quot;&gt;&lt;script&gt;">
         <header class="site-header" onclick="evil()">
           <a href="/about"><img src="/img/logo.png" alt="Logo" onerror="alert(1)"></a>
           <script>alert("xss-header")</script>
@@ -69,6 +69,9 @@ def test_parse_branding_from_html_rewrites_urls_strips_scripts_and_extracts_colo
     branding = parse_branding_from_html(sample_html, "https://clinic.example.com/blog/")
 
     assert branding["brand_color"] == "#1a5f7a"
+    assert branding["body_class"] == "dark bg-slate-950 text-whitescript"
+    assert '"' not in branding["body_class"]
+    assert "<" not in branding["body_class"]
     assert 'href="https://clinic.example.com/assets/site.css"' in branding["head_assets_html"]
     assert "fonts.googleapis.com" in branding["head_assets_html"]
     assert "<style>" in branding["head_assets_html"]
@@ -91,6 +94,7 @@ def test_parse_branding_nav_fallback_and_default_color() -> None:
     """
     branding = parse_branding_from_html(sample_html, "https://dental.example.com")
     assert branding["brand_color"] == DEFAULT_BRAND_COLOR
+    assert branding["body_class"] == ""
     assert "<nav>" in branding["header_html"]
     assert 'href="https://dental.example.com/services"' in branding["header_html"]
     assert branding["footer_html"] == ""
@@ -144,6 +148,7 @@ def test_admin_clone_branding_endpoint_persists_branding(
         "header_html": '<header><a href="https://clinic.example.com/">Home</a></header>',
         "footer_html": "<footer>Clinic Footer</footer>",
         "brand_color": "#2563eb",
+        "body_class": "dark bg-black",
     }
 
     app = create_app()
@@ -206,7 +211,9 @@ def test_admin_clone_branding_endpoint_persists_branding(
             session.commit()
 
 
-def test_bridge_php_renders_branding_and_sanitizes_figures_and_images(tmp_path: Path) -> None:
+def test_bridge_php_renders_branding_faq_accordions_reading_time_and_grid_index(
+    tmp_path: Path,
+) -> None:
     php_bin = shutil.which("php")
     if not php_bin:
         pytest.skip("php CLI not available on PATH")
@@ -247,7 +254,7 @@ def test_bridge_php_renders_branding_and_sanitizes_figures_and_images(tmp_path: 
             title="Knee Rehab Guide",
             meta_description="Safe knee rehab exercises.",
             body_html=(
-                "<p>Follow these exercises.</p>"
+                "<p>Follow these exercises daily for steady knee mobility improvement.</p>"
                 '<figure class="blog-img blog-img-center">'
                 '<img src="https://cdn.example.com/knee.jpg" '
                 'alt="Knee exercise" onerror="alert(1)" />'
@@ -255,6 +262,14 @@ def test_bridge_php_renders_branding_and_sanitizes_figures_and_images(tmp_path: 
                 "</figure>"
                 '<img src="javascript:alert(2)" alt="Bad image" />'
             ),
+            faqs=[
+                FaqEntry(
+                    question="How often should I do knee rehab exercises?",
+                    answer="Most patients start with 10 minutes once a day.",
+                )
+            ],
+            published_at="2026-12-16T09:00:00+00:00",
+            author_name="Apex Physio",
             branding={
                 "head_assets_html": (
                     '<link rel="stylesheet" href="https://clinic.example.com/style.css">'
@@ -267,6 +282,7 @@ def test_bridge_php_renders_branding_and_sanitizes_figures_and_images(tmp_path: 
                 ),
                 "footer_html": '<footer class="clinic-ftr">All rights reserved</footer>',
                 "brand_color": "#1d4ed8",
+                "body_class": "dark bg-neutral-950 text-white",
             },
         )
         res = publisher.publish(payload)
@@ -275,16 +291,90 @@ def test_bridge_php_renders_branding_and_sanitizes_figures_and_images(tmp_path: 
         with urllib.request.urlopen(res.url, timeout=5) as resp:
             page_html = resp.read().decode("utf-8")
 
+        assert '<body class="dark bg-neutral-950 text-white">' in page_html
         assert "--clinic-brand-color: #1d4ed8;" in page_html
         assert 'href="https://clinic.example.com/style.css"' in page_html
         assert "Clinic Home" in page_html
         assert "All rights reserved" in page_html
+        assert "By Apex Physio" in page_html
+        assert "Dec 16, 2026" in page_html
+        assert "1 min read" in page_html
+        assert '<details class="bt-faq-accordion">' in page_html
+        assert "<summary>How often should I do knee rehab exercises?</summary>" in page_html
         assert '<figure class="blog-img blog-img-center">' in page_html
         assert 'src="https://cdn.example.com/knee.jpg"' in page_html
         assert "onerror=" not in page_html
         assert "javascript:alert" not in page_html
         assert "alert(8)" not in page_html
         assert "alert(9)" not in page_html
+
+        with urllib.request.urlopen(f"{base_url}/blog/index.html", timeout=5) as idx_resp:
+            index_html = idx_resp.read().decode("utf-8")
+
+        assert 'class="bt-grid"' in index_html
+        assert 'class="bt-card"' in index_html
+        assert "Knee Rehab Guide" in index_html
+        assert '<body class="dark bg-neutral-950 text-white">' in index_html
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+
+def test_bridge_php_preserve_index_does_not_overwrite_custom_index(tmp_path: Path) -> None:
+    php_bin = shutil.which("php")
+    if not php_bin:
+        pytest.skip("php CLI not available on PATH")
+
+    docroot = tmp_path / "docroot"
+    blog_dir = docroot / "blog"
+    blog_dir.mkdir(parents=True)
+    shutil.copy2("bridge/bridge.php", docroot / "bridge.php")
+    shutil.copy2("bridge/template.html", docroot / "template.html")
+
+    custom_index = "<!doctype html><html><body><h1>Custom Agency Blog Index</h1></body></html>"
+    custom_sitemap = '<?xml version="1.0" encoding="UTF-8"?><urlset><custom/></urlset>'
+    (blog_dir / "index.html").write_text(custom_index, encoding="utf-8")
+    (blog_dir / "sitemap.xml").write_text(custom_sitemap, encoding="utf-8")
+
+    secret = "bridge-preserve-secret"
+    secret_file = tmp_path / "bridge_secret.txt"
+    secret_file.write_text(secret, encoding="utf-8")
+
+    clinic_id = uuid.uuid4()
+    port = _find_free_port()
+    env = os.environ.copy()
+    env["CLINIC_BRIDGE_SECRET_FILE"] = str(secret_file)
+    env["CLINIC_BRIDGE_CLINIC_ID"] = str(clinic_id)
+    env["CLINIC_BRIDGE_STATE_DIR"] = str(tmp_path / "state")
+    env["CLINIC_BRIDGE_PRESERVE_INDEX"] = "1"
+
+    proc = subprocess.Popen(
+        [php_bin, "-S", f"127.0.0.1:{port}", "-t", str(docroot)],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    time.sleep(0.5)
+
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+        publisher = BridgePublisher(
+            bridge_url=f"{base_url}/bridge.php",
+            bridge_secret=secret,
+            clinic_id=clinic_id,
+        )
+        res = publisher.publish(
+            PublishPayload(
+                slug="preserved-index-post",
+                title="Preserved Index Post",
+                meta_description="Should not overwrite custom index.",
+                body_html="<p>Article content here.</p>",
+            )
+        )
+        assert res.ok is True
+        assert (blog_dir / "preserved-index-post" / "index.html").is_file()
+        assert (blog_dir / "index.html").read_text(encoding="utf-8") == custom_index
+        assert (blog_dir / "sitemap.xml").read_text(encoding="utf-8") == custom_sitemap
     finally:
         proc.terminate()
         proc.wait(timeout=5)

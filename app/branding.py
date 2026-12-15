@@ -21,6 +21,7 @@ _CSS_BRAND_VAR_RE = re.compile(
     r"--(?:brand|primary|accent|theme)[a-z0-9_-]*\s*:\s*(#[0-9a-fA-F]{6})\b",
     re.IGNORECASE,
 )
+_INVALID_BODY_CLASS_RE = re.compile(r"[^a-zA-Z0-9 _:/-]+")
 _STRIPPED_BLOCK_TAGS: frozenset[str] = frozenset({"script", "iframe", "object", "embed"})
 _VOID_TAGS: frozenset[str] = frozenset(
     {
@@ -146,6 +147,11 @@ def fetch_website_html(
     raise BrandingError(f"Failed to fetch website {url}")
 
 
+def _sanitize_body_class(raw_class: str) -> str:
+    cleaned = _INVALID_BODY_CLASS_RE.sub("", raw_class)
+    return " ".join(cleaned.split())
+
+
 def _rewrite_url_attr(value: str, base_url: str) -> str | None:
     cleaned = value.strip()
     if not cleaned:
@@ -185,8 +191,10 @@ class _BrandingHTMLParser(HTMLParser):
 
         self.head_assets: list[str] = []
         self.theme_color: str | None = None
+        self.body_class: str = ""
         self.css_texts: list[str] = []
 
+        self._body_seen = False
         self._in_style = False
         self._current_style_parts: list[str] = []
 
@@ -214,6 +222,12 @@ class _BrandingHTMLParser(HTMLParser):
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         lower = tag.lower()
         attr_map = {k.lower(): (v or "") for k, v in attrs}
+
+        if lower == "body" and not self._body_seen:
+            self._body_seen = True
+            raw_cls = attr_map.get("class", "")
+            if raw_cls:
+                self.body_class = _sanitize_body_class(raw_cls)
 
         if (
             lower == "meta"
@@ -335,7 +349,7 @@ class _BrandingHTMLParser(HTMLParser):
 
 
 def parse_branding_from_html(html_text: str, base_url: str) -> dict[str, str]:
-    """Extract stylesheets, header/nav, footer, and brand_color from website HTML."""
+    """Extract stylesheets, header/nav, footer, body_class, and brand_color from website HTML."""
     parser = _BrandingHTMLParser(base_url)
     parser.feed(html_text)
     parser.close()
@@ -360,6 +374,7 @@ def parse_branding_from_html(html_text: str, base_url: str) -> dict[str, str]:
         "header_html": header_html,
         "footer_html": footer_html,
         "brand_color": brand_color,
+        "body_class": parser.body_class,
     }
 
 
