@@ -78,4 +78,31 @@
     </div>
   </form>
 </div>
+
+{% if mode == 'edit' and clinic_id %}
+<div class="card">
+  <h2>Website Branding</h2>
+  {% if branding_cloned %}
+  <p style="color:#065f46;font-weight:600;">Website branding cloned and saved successfully.</p>
+  {% endif %}
+  {% if branding_error %}
+  <div class="error">{{ branding_error }}</div>
+  {% endif %}
+  {% if branding %}
+  <p>
+    <strong>Status:</strong> Cloned &middot;
+    <strong>Brand Color:</strong>
+    <span style="display:inline-block;width:14px;height:14px;vertical-align:middle;border-radius:3px;background:{{ branding.get('brand_color', '#0f766e') }};"></span>
+    <code>{{ branding.get('brand_color', '#0f766e') }}</code>
+  </p>
+  {% else %}
+  <p>No website branding cloned yet. Published posts will use the default minimal layout.</p>
+  {% endif %}
+  <form method="post" action="/admin/clinics/{{ clinic_id }}/clone-branding">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button type="submit" class="btn">Clone Website Branding</button>
+  </form>
+</div>
+{% endif %}
 {% endblock %}
+

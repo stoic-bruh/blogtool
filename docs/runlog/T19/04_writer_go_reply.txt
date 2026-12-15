@@ -1,0 +1,3721 @@
+<USER_REQUEST>
+BRANDING_FETCH_BYTES:
+raise BrandingError(
+f"Website HTML exceeded {MAX_BRANDING_FETCH_BYTES} bytes for {final_url}"
+)
+return raw_bytes.decode(charset, errors="replace"), final_url
+except urllib.error.HTTPError as exc:
+if exc.code in _REDIRECT_STATUS_CODES:
+location = exc.headers.get("Location") if exc.headers else None
+if not location:
+raise BrandingError(
+f"Redirect HTTP {exc.code} missing Location header for {current_url}"
+) from exc
+if hop >= MAX_BRANDING_REDIRECTS:
+raise BrandingError(
+f"Exceeded maximum redirects ({MAX_BRANDING_REDIRECTS}) for {url}"
+) from exc
+current_url = urllib.parse.urljoin(current_url, location.strip())
+continue
+raise BrandingError(f"Website returned HTTP {exc.code} for {current_url}") from exc
+except urllib.error.URLError as exc:
+raise BrandingError(f"Failed to fetch website {current_url}: {exc.reason}") from exc
+
+```
+raise BrandingError(f"Failed to fetch website {url}")
+
+```
+
+def _rewrite_url_attr(value: str, base_url: str) -> str | None:
+cleaned = value.strip()
+if not cleaned:
+return None
+lower = cleaned.lower()
+if lower.startswith(("javascript:", "vbscript:", "data:")):
+return None
+if lower.startswith(("#", "mailto:", "tel:")):
+return cleaned
+return urllib.parse.urljoin(base_url, cleaned)
+
+def _format_attrs(attrs: list[tuple[str, str | None]], base_url: str) -> str:
+rendered: list[str] = []
+for raw_name, raw_val in attrs:
+name = raw_name.lower()
+if name.startswith("on"):
+continue
+if raw_val is None:
+rendered.append(name)
+continue
+val = raw_val
+if name in {"href", "src"}:
+rewritten = _rewrite_url_attr(val, base_url)
+if rewritten is None:
+continue
+val = rewritten
+escaped = html.escape(val, quote=True)
+rendered.append(f'{name}="{escaped}"')
+return (" " + " ".join(rendered)) if rendered else ""
+
+class _BrandingHTMLParser(HTMLParser):
+def **init**(self, base_url: str) -> None:
+super().**init**(convert_charrefs=False)
+self._base_url = base_url
+
+```
+    self.head_assets: list[str] = []
+    self.theme_color: str | None = None
+    self.css_texts: list[str] = []
+
+    self._in_style = False
+    self._current_style_parts: list[str] = []
+
+    self._capture_target: str | None = None  # "header", "nav", "footer"
+    self._capture_depth = 0
+    self._skip_depth = 0
+
+    self.header_parts: list[str] = []
+    self.nav_parts: list[str] = []
+    self.footer_parts: list[str] = []
+
+    self._header_done = False
+    self._nav_done = False
+    self._footer_done = False
+
+def _active_buffer(self) -> list[str] | None:
+    if self._capture_target == "header":
+        return self.header_parts
+    if self._capture_target == "nav":
+        return self.nav_parts
+    if self._capture_target == "footer":
+        return self.footer_parts
+    return None
+
+def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+    lower = tag.lower()
+    attr_map = {k.lower(): (v or "") for k, v in attrs}
+
+    if lower == "meta" and self.theme_color is None:
+        if attr_map.get("name", "").strip().lower() == "theme-color":
+            candidate = attr_map.get("content", "").strip()
+            if _HEX_COLOR_RE.fullmatch(candidate):
+                self.theme_color = candidate.lower()
+
+    if lower == "link":
+        rel_tokens = attr_map.get("rel", "").lower().split()
+        href = attr_map.get("href", "").strip()
+        if "stylesheet" in rel_tokens and href:
+            formatted = _format_attrs(attrs, self._base_url)
+            if 'href="' in formatted:
+                self.head_assets.append(f"<link{formatted}>")
+
+    if lower == "style" and not self._in_style:
+        self._in_style = True
+        self._current_style_parts = [f"<style{_format_attrs(attrs, self._base_url)}>"]
+
+    if self._capture_target is None:
+        if lower == "header" and not self._header_done:
+            self._capture_target = "header"
+            self._capture_depth = 1
+            self.header_parts.append(f"<header{_format_attrs(attrs, self._base_url)}>")
+            return
+        if lower == "nav" and not self._nav_done and not self._header_done:
+            self._capture_target = "nav"
+            self._capture_depth = 1
+            self.nav_parts.append(f"<nav{_format_attrs(attrs, self._base_url)}>")
+            return
+        if lower == "footer" and not self._footer_done:
+            self._capture_target = "footer"
+            self._capture_depth = 1
+            self.footer_parts.append(f"<footer{_format_attrs(attrs, self._base_url)}>")
+            return
+        return
+
+    if lower in _STRIPPED_BLOCK_TAGS:
+        if lower not in _VOID_TAGS:
+            self._skip_depth += 1
+        return
+
+    if self._skip_depth > 0:
+        if lower not in _VOID_TAGS:
+            self._skip_depth += 1
+        return
+
+    if lower == self._capture_target:
+        self._capture_depth += 1
+
+    buf = self._active_buffer()
+    if buf is not None:
+        buf.append(f"<{lower}{_format_attrs(attrs, self._base_url)}>")
+
+def handle_endtag(self, tag: str) -> None:
+    lower = tag.lower()
+
+    if lower == "style" and self._in_style:
+        self._in_style = False
+        self._current_style_parts.append("</style>")
+        self.head_assets.append("".join(self._current_style_parts))
+        self._current_style_parts = []
+
+    if self._capture_target is None:
+        return
+
+    if self._skip_depth > 0:
+        self._skip_depth -= 1
+        return
+
+    if lower in _VOID_TAGS:
+        return
+
+    buf = self._active_buffer()
+    if buf is not None:
+        buf.append(f"</{lower}>")
+
+    if lower == self._capture_target:
+        self._capture_depth -= 1
+        if self._capture_depth <= 0:
+            if self._capture_target == "header":
+                self._header_done = True
+            elif self._capture_target == "nav":
+                self._nav_done = True
+            elif self._capture_target == "footer":
+                self._footer_done = True
+            self._capture_target = None
+            self._capture_depth = 0
+
+def handle_data(self, data: str) -> None:
+    if self._in_style:
+        self._current_style_parts.append(data)
+        self.css_texts.append(data)
+    if self._capture_target is not None and self._skip_depth == 0:
+        buf = self._active_buffer()
+        if buf is not None:
+            buf.append(data)
+
+def handle_entityref(self, name: str) -> None:
+    ref = f"&{name};"
+    if self._in_style:
+        self._current_style_parts.append(ref)
+    if self._capture_target is not None and self._skip_depth == 0:
+        buf = self._active_buffer()
+        if buf is not None:
+            buf.append(ref)
+
+def handle_charref(self, name: str) -> None:
+    ref = f"&#{name};"
+    if self._in_style:
+        self._current_style_parts.append(ref)
+    if self._capture_target is not None and self._skip_depth == 0:
+        buf = self._active_buffer()
+        if buf is not None:
+            buf.append(ref)
+
+```
+
+def parse_branding_from_html(html_text: str, base_url: str) -> dict[str, str]:
+"""Extract stylesheets, header/nav, footer, and brand_color from website HTML."""
+parser = _BrandingHTMLParser(base_url)
+parser.feed(html_text)
+parser.close()
+
+```
+header_html = "".join(parser.header_parts).strip()
+if not header_html:
+    header_html = "".join(parser.nav_parts).strip()
+footer_html = "".join(parser.footer_parts).strip()
+head_assets_html = "\n".join(parser.head_assets).strip()
+
+brand_color = parser.theme_color
+if brand_color is None:
+    combined_css = "\n".join(parser.css_texts)
+    match = _CSS_BRAND_VAR_RE.search(combined_css)
+    if match:
+        brand_color = match.group(1).lower()
+if brand_color is None or not _HEX_COLOR_RE.fullmatch(brand_color):
+    brand_color = DEFAULT_BRAND_COLOR
+
+return {
+    "head_assets_html": head_assets_html,
+    "header_html": header_html,
+    "footer_html": footer_html,
+    "brand_color": brand_color,
+}
+
+```
+
+def clone_website_branding(
+url: str,
+*,
+timeout_seconds: float = 15.0,
+allow_private_hosts: bool = False,
+) -> dict[str, str]:
+"""Fetch a clinic website safely and extract reusable branding fragments."""
+html_text, final_url = fetch_website_html(
+url,
+timeout_seconds=timeout_seconds,
+allow_private_hosts=allow_private_hosts,
+)
+return parse_branding_from_html(html_text, final_url)
+
+```
+
+app/admin/router.py
+```python
+from __future__ import annotations
+
+import urllib.parse
+from collections.abc import Generator
+from datetime import UTC, datetime
+from decimal import Decimal
+from pathlib import Path
+from typing import Annotated, Any
+from uuid import UUID, uuid4
+
+from fastapi import APIRouter, Depends, Form, HTTPException, Request, status
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from fastapi.templating import Jinja2Templates
+from pydantic import ValidationError
+from sqlalchemy.orm import Session
+
+from app.admin.auth import (
+    SESSION_COOKIE_NAME,
+    AdminAuthNotConfiguredError,
+    create_session_token,
+    generate_csrf_token,
+    get_authenticated_admin,
+    verify_credentials,
+    verify_csrf_token,
+)
+from app.admin.queries import (
+    get_clinic_ai_cost_usd,
+    list_all_clinics,
+    list_content_plans_for_clinic,
+    list_plan_items_for_clinic,
+    reschedule_job_now,
+)
+from app.branding import BrandingError, clone_website_branding
+from app.clinic_profile import ClinicProfileCreate, ClinicProfileUpdate
+from app.db.models import Post, PostStatus
+from app.db.repositories import (
+    ClinicRepository,
+    JobRepository,
+    LLMUsageRepository,
+    NotificationRepository,
+    PlanItemRepository,
+    PostRepository,
+    PostVersionRepository,
+    PublishLogRepository,
+)
+from app.db.session import create_session_factory, get_session
+from publish.worker import PUBLISH_POST_JOB_TYPE, enqueue_publish_post
+from scheduling.worker import (
+    DRAFT_POST_JOB_TYPE,
+    PLAN_MONTH_JOB_TYPE,
+    VERIFY_POST_JOB_TYPE,
+)
+
+TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
+templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
+
+router = APIRouter(prefix="/admin", tags=["admin"])
+
+ALLOWED_MANUAL_JOB_TYPES = frozenset(
+    {
+        PLAN_MONTH_JOB_TYPE,
+        DRAFT_POST_JOB_TYPE,
+        VERIFY_POST_JOB_TYPE,
+        PUBLISH_POST_JOB_TYPE,
+    }
+)
+
+
+def get_db_session(request: Request) -> Generator[Session, None, None]:
+    factory = getattr(request.app.state, "session_factory", None)
+    if factory is None:
+        factory = create_session_factory()
+        request.app.state.session_factory = factory
+    yield from get_session(factory)
+
+
+SessionDep = Annotated[Session, Depends(get_db_session)]
+
+
+def _require_admin(request: Request) -> str | None:
+    return get_authenticated_admin(request)
+
+
+def _redirect_login() -> RedirectResponse:
+    return RedirectResponse(url="/admin/login", status_code=status.HTTP_303_SEE_OTHER)
+
+
+def _build_profile_payload(
+    form_data: dict[str, str],
+    *,
+    is_update: bool,
+) -> dict[str, Any]:
+    questions = [form_data.get(f"question_{idx}", "").strip() for idx in range(1, 6)]
+    posting_days = [
+        day.strip().lower() for day in form_data.get("posting_days", "").split(",") if day.strip()
+    ]
+    avoid_list = [
+        item.strip() for item in form_data.get("avoid_list", "").split(",") if item.strip()
+    ]
+    posts_per_month_raw = form_data.get("posts_per_month", "").strip()
+    posts_per_month = int(posts_per_month_raw) if posts_per_month_raw.isdigit() else 4
+    niche = form_data.get("niche", "").strip()
+    website = form_data.get("website_url", "").strip() or form_data.get("website", "").strip()
+    consent = form_data.get("whatsapp_consent") in ("on", "true", "1")
+
+    raw: dict[str, Any] = {
+        "name": form_data.get("name", "").strip(),
+        "website": website,
+        "specialty": niche,
+        "niche": niche or None,
+        "whatsapp_number": form_data.get("whatsapp_number", "").strip() or None,
+        "whatsapp_consent": consent,
+        "whatsapp_consent_at": datetime.now(UTC) if consent else None,
+        "timezone": form_data.get("timezone", "Asia/Kolkata").strip() or "Asia/Kolkata",
+        "posting_frequency": f"{posts_per_month}_per_month",
+        "posting_days": posting_days or ["mon", "thu"],
+        "posting_time": form_data.get("posting_time", "09:00").strip() or "09:00",
+        "tone": form_data.get("tone", "").strip() or "clear, empathetic, evidence-informed",
+        "topics_and_claims_to_avoid": avoid_list,
+        "common_patient_questions": questions,
+        "bridge_url": form_data.get("bridge_url", "").strip() or None,
+    }
+
+    bridge_secret = form_data.get("bridge_secret", "").strip()
+    if bridge_secret or not is_update:
+        raw["bridge_secret"] = bridge_secret or None
+
+    model_cls = ClinicProfileUpdate if is_update else ClinicProfileCreate
+    allowed_fields = set(model_cls.model_fields.keys())
+    return {key: value for key, value in raw.items() if key in allowed_fields}
+
+
+def _next_version_number(session: Session, clinic_id: UUID, post_id: UUID) -> int:
+    versions = PostVersionRepository(session).list_for_post(clinic_id, post_id)
+    if not versions:
+        return 1
+    return max(v.version for v in versions) + 1
+
+
+def _snapshot_post(post: Post) -> dict[str, Any]:
+    return {
+        "title": post.title,
+        "slug": post.slug,
+        "status": post.status,
+        "sections": post.sections,
+        "scorecard": post.scorecard,
+    }
+
+
+@router.get("", include_in_schema=False)
+def admin_root() -> RedirectResponse:
+    return RedirectResponse(url="/admin/clinics", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@router.get("/login", response_class=HTMLResponse)
+def login_page(request: Request) -> Response:
+    return templates.TemplateResponse(
+        request=request,
+        name="login.html",
+        context={"error": None},
+    )
+
+
+@router.post("/login", response_class=HTMLResponse)
+def login_submit(
+    request: Request,
+    username: str = Form(...),
+    password: str = Form(...),
+) -> Response:
+    try:
+        valid = verify_credentials(username, password)
+    except AdminAuthNotConfiguredError as exc:
+        return templates.TemplateResponse(
+            request=request,
+            name="login.html",
+            context={"error": str(exc)},
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        )
+
+    if not valid:
+        return templates.TemplateResponse(
+            request=request,
+            name="login.html",
+            context={"error": "Invalid username or password."},
+            status_code=status.HTTP_401_UNAUTHORIZED,
+        )
+
+    token = create_session_token(username)
+    response = RedirectResponse(url="/admin/clinics", status_code=status.HTTP_303_SEE_OTHER)
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        path="/",
+    )
+    return response
+
+
+@router.post("/logout")
+def logout(
+    request: Request,
+    csrf_token: str = Form(...),
+) -> RedirectResponse:
+    if _require_admin(request) is not None:
+        verify_csrf_token(request, csrf_token)
+    response = _redirect_login()
+    response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+    return response
+
+
+@router.get("/clinics", response_class=HTMLResponse)
+def clinics_list(
+    request: Request,
+    session: SessionDep,
+) -> Response:
+    admin = _require_admin(request)
+    if admin is None:
+        return _redirect_login()
+
+    clinics = list_all_clinics(session)
+    return templates.TemplateResponse(
+        request=request,
+        name="clinics_list.html",
+        context={
+            "admin": admin,
+            "csrf_token": generate_csrf_token(request),
+            "clinics": clinics,
+        },
+    )
+
+
+@router.get("/clinics/new", response_class=HTMLResponse)
+def clinic_new_form(request: Request) -> Response:
+    admin = _require_admin(request)
+    if admin is None:
+        return _redirect_login()
+
+    return templates.TemplateResponse(
+        request=request,
+        name="clinic_form.html",
+        context={
+            "admin": admin,
+            "csrf_token": generate_csrf_token(request),
+            "mode": "create",
+            "clinic_id": None,
+            "form": {},
+            "branding": None,
+            "branding_cloned": False,
+            "branding_error": None,
+            "error": None,
+        },
+    )
+
+
+@router.post("/clinics/new", response_class=HTMLResponse)
+async def clinic_create(
+    request: Request,
+    session: SessionDep,
+) -> Response:
+    admin = _require_admin(request)
+    if admin is None:
+        return _redirect_login()
+
+    raw_form = await request.form()
+    form_data = {str(k): str(v) for k, v in raw_form.items()}
+    verify_csrf_token(request, form_data.get("csrf_token", ""))
+
+    try:
+        payload = _build_profile_payload(form_data, is_update=False)
+        profile_in = ClinicProfileCreate.model_validate(payload)
+        ClinicRepository(session).create_with_profile(profile_in)
+        session.commit()
+    except (ValidationError, ValueError) as exc:
+        session.rollback()
+        return templates.TemplateResponse(
+            request=request,
+            name="clinic_form.html",
+            context={
+                "admin": admin,
+                "csrf_token": generate_csrf_token(request),
+                "mode": "create",
+                "clinic_id": None,
+                "form": form_data,
+                "branding": None,
+                "branding_cloned": False,
+                "branding_error": None,
+                "error": str(exc),
+            },
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        )
+
+    return RedirectResponse(url="/admin/clinics", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@router.get("/clinics/{clinic_id}/edit", response_class=HTMLResponse)
+def clinic_edit_form(
+    clinic_id: UUID,
+    request: Request,
+    session: SessionDep,
+) -> Response:
+    admin = _require_admin(request)
+    if admin is None:
+        return _redirect_login()
+
+    repo = ClinicRepository(session)
+    clinic = repo.get_by_id(clinic_id)
+    if clinic is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Clinic not found")
+
+    profile = repo.get_profile(clinic_id)
+    profile_dict = profile.model_dump() if profile is not None else {}
+    questions = profile_dict.get("common_patient_questions") or []
+    schedule = profile_dict.get("posting_schedule") or {}
+    days = schedule.get("days") or profile_dict.get("posting_days") or []
+
+    form_defaults: dict[str, Any] = {
+        "name": profile_dict.get("name") or getattr(clinic, "name", ""),
+        "niche": profile_dict.get("niche") or getattr(clinic, "niche", ""),
+        "city": profile_dict.get("city", ""),
+        "state": profile_dict.get("state", ""),
+        "country": profile_dict.get("country", ""),
+        "address": profile_dict.get("address", ""),
+        "phone": profile_dict.get("phone", ""),
+        "website_url": profile_dict.get("website_url")
+        or profile_dict.get("website")
+        or getattr(clinic, "website", "")
+        or "",
+        "whatsapp_number": profile_dict.get("whatsapp_number", ""),
+        "whatsapp_consent": bool(profile_dict.get("whatsapp_consent", False)),
+        "timezone": profile_dict.get("timezone") or schedule.get("timezone") or "Asia/Kolkata",
+        "posting_days": ",".join(days) if isinstance(days, list) else str(days),
+        "posting_time": schedule.get("time") or profile_dict.get("posting_time") or "09:00",
+        "posts_per_month": schedule.get("posts_per_month")
+        or profile_dict.get("posts_per_month")
+        or 4,
+        "tone": profile_dict.get("tone", ""),
+        "avoid_list": ",".join(profile_dict.get("avoid_list") or []),
+        "bridge_url": profile_dict.get("bridge_url") or "",
+    }
+    for idx in range(1, 6):
+        form_defaults[f"question_{idx}"] = questions[idx - 1] if len(questions) >= idx else ""
+
+    raw_profile = clinic.profile if isinstance(clinic.profile, dict) else {}
+    branding = raw_profile.get("branding") if isinstance(raw_profile.get("branding"), dict) else None
+
+    return templates.TemplateResponse(
+        request=request,
+        name="clinic_form.html",
+        context={
+            "admin": admin,
+            "csrf_token": generate_csrf_token(request),
+            "mode": "edit",
+            "clinic_id": clinic_id,
+            "form": form_defaults,
+            "branding": branding,
+            "branding_cloned": request.query_params.get("branding_cloned") == "1",
+            "branding_error": request.query_params.get("branding_error"),
+            "error": None,
+        },
+    )
+
+
+@router.post("/clinics/{clinic_id}/edit", response_class=HTMLResponse)
+async def clinic_update(
+    clinic_id: UUID,
+    request: Request,
+    session: SessionDep,
+) -> Response:
+    admin = _require_admin(request)
+    if admin is None:
+        return _redirect_login()
+
+    raw_form = await request.form()
+    form_data = {str(k): str(v) for k, v in raw_form.items()}
+    verify_csrf_token(request, form_data.get("csrf_token", ""))
+
+    repo = ClinicRepository(session)
+    clinic = repo.get_by_id(clinic_id)
+    if clinic is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Clinic not found")
+
+    try:
+        payload = _build_profile_payload(form_data, is_update=True)
+        profile_update = ClinicProfileUpdate.model_validate(payload)
+        repo.update_profile(clinic_id, profile_update)
+        session.commit()
+    except (ValidationError, ValueError) as exc:
+        session.rollback()
+        raw_profile = clinic.profile if isinstance(clinic.profile, dict) else {}
+        branding = (
+            raw_profile.get("branding") if isinstance(raw_profile.get("branding"), dict) else None
+        )
+        return templates.TemplateResponse(
+            request=request,
+            name="clinic_form.html",
+            context={
+                "admin": admin,
+                "csrf_token": generate_csrf_token(request),
+                "mode": "edit",
+                "clinic_id": clinic_id,
+                "form": form_data,
+                "branding": branding,
+                "branding_cloned": False,
+                "branding_error": None,
+                "error": str(exc),
+            },
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        )
+
+    return RedirectResponse(url="/admin/clinics", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@router.post("/clinics/{clinic_id}/clone-branding")
+def clinic_clone_branding(
+    clinic_id: UUID,
+    request: Request,
+    session: SessionDep,
+    csrf_token: str = Form(...),
+) -> RedirectResponse:
+    if _require_admin(request) is None:
+        return _redirect_login()
+    verify_csrf_token(request, csrf_token)
+
+    clinic = ClinicRepository(session).get_by_id(clinic_id)
+    if clinic is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Clinic not found")
+
+    website = (clinic.website or "").strip()
+    if not website:
+        err = urllib.parse.quote("Clinic website URL is not configured.")
+        return RedirectResponse(
+            url=f"/admin/clinics/{clinic_id}/edit?branding_error={err}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+
+    cloner = getattr(request.app.state, "branding_cloner", None) or clone_website_branding
+    try:
+        branding = cloner(website)
+    except BrandingError as exc:
+        err = urllib.parse.quote(str(exc))
+        return RedirectResponse(
+            url=f"/admin/clinics/{clinic_id}/edit?branding_error={err}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+
+    updated_profile = dict(clinic.profile or {})
+    updated_profile["branding"] = branding
+    clinic.profile = updated_profile
+    session.commit()
+
+    return RedirectResponse(
+        url=f"/admin/clinics/{clinic_id}/edit?branding_cloned=1",
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+
+
+@router.post("/clinics/{clinic_id}/pause")
+def clinic_pause_toggle(
+    clinic_id: UUID,
+    request: Request,
+    session: SessionDep,
+    csrf_token: str = Form(...),
+    paused: str = Form(...),
+) -> RedirectResponse:
+    if _require_admin(request) is None:
+        return _redirect_login()
+    verify_csrf_token(request, csrf_token)
+
+    repo = ClinicRepository(session)
+    if repo.get_by_id(clinic_id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Clinic not found")
+
+    repo.set_paused(clinic_id, paused=(paused.lower() == "true"))
+    session.commit()
+    return RedirectResponse(url="/admin/clinics", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@router.get("/clinics/{clinic_id}/plans", response_class=HTMLResponse)
+def clinic_plans(
+    clinic_id: UUID,
+    request: Request,
+    session: SessionDep,
+) -> Response:
+    admin = _require_admin(request)
+    if admin is None:
+        return _redirect_login()
+
+    clinic = ClinicRepository(session).get_by_id(clinic_id)
+    if clinic is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Clinic not found")
+
+    plans = list_content_plans_for_clinic(session, clinic_id)
+    items = list_plan_items_for_clinic(session, clinic_id)
+    items_by_plan: dict[UUID, list[Any]] = {}
+    for item in items:
+        items_by_plan.setdefault(item.content_plan_id, []).append(item)
+
+    return templates.TemplateResponse(
+        request=request,
+        name="plan_view.html",
+        context={
+            "admin": admin,
+            "csrf_token": generate_csrf_token(request),
+            "clinic": clinic,
+            "plans": plans,
+            "items_by_plan": items_by_plan,
+        },
+    )
+
+
+@router.get("/clinics/{clinic_id}/posts", response_class=HTMLResponse)
+def clinic_posts(
+    clinic_id: UUID,
+    request: Request,
+    session: SessionDep,
+) -> Response:
+    admin = _require_admin(request)
+    if admin is None:
+        return _redirect_login()
+
+    clinic = ClinicRepository(session).get_by_id(clinic_id)
+    if clinic is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Clinic not found")
+
+    posts = PostRepository(session).list_for_clinic(clinic_id)
+    return templates.TemplateResponse(
+        request=request,
+        name="posts_list.html",
+        context={
+            "admin": admin,
+            "csrf_token": generate_csrf_token(request),
+            "clinic": clinic,
+            "posts": posts,
+        },
+    )
+
+
+@router.get("/clinics/{clinic_id}/posts/{post_id}", response_class=HTMLResponse)
+def post_detail(
+    clinic_id: UUID,
+    post_id: UUID,
+    request: Request,
+    session: SessionDep,
+) -> Response:
+    admin = _require_admin(request)
+    if admin is None:
+        return _redirect_login()
+
+    clinic = ClinicRepository(session).get_by_id(clinic_id)
+    if clinic is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Clinic not found")
+
+    post = PostRepository(session).get_by_id(clinic_id, post_id)
+    if post is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post not found")
+
+    versions = PostVersionRepository(session).list_for_post(clinic_id, post_id)
+    return templates.TemplateResponse(
+        request=request,
+        name="post_detail.html",
+        context={
+            "admin": admin,
+            "csrf_token": generate_csrf_token(request),
+            "clinic": clinic,
+            "post": post,
+            "versions": versions,
+            "is_editable": post.status != PostStatus.PUBLISHED.value,
+            "can_hold": post.status
+            in (
+                PostStatus.APPROVED.value,
+                PostStatus.SCHEDULED.value,
+                PostStatus.PREVIEW_SENT.value,
+            ),
+            "can_release": post.status
+            in (PostStatus.ON_HOLD.value, PostStatus.HELD_FOR_REVIEW.value),
+        },
+    )
+
+
+@router.post("/clinics/{clinic_id}/posts/{post_id}/edit")
+async def post_edit(
+    clinic_id: UUID,
+    post_id: UUID,
+    request: Request,
+    session: SessionDep,
+) -> RedirectResponse:
+    if _require_admin(request) is None:
+        return _redirect_login()
+
+    raw_form = await request.form()
+    form_data = {str(k): str(v) for k, v in raw_form.items()}
+    verify_csrf_token(request, form_data.get("csrf_token", ""))
+
+    post_repo = PostRepository(session)
+    post = post_repo.get_by_id(clinic_id, post_id)
+    if post is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post not found")
+    if post.status == PostStatus.PUBLISHED.value:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot edit a post after it has been published.",
+        )
+
+    new_title = form_data.get("title", "").strip()
+    if new_title:
+        post.title = new_title
+
+    existing_sections = list(post.sections or [])
+    updated_sections: list[dict[str, Any]] = []
+    for idx, section in enumerate(existing_sections):
+        sec_copy = dict(section)
+        h2_key = "h2" if "h2" in sec_copy or "heading" not in sec_copy else "heading"
+        body_key = (
+            "body_markdown" if "body_markdown" in sec_copy or "body" not in sec_copy else "body"
+        )
+        if f"section_h2_{idx}" in form_data:
+            sec_copy[h2_key] = form_data[f"section_h2_{idx}"].strip()
+        if f"section_body_{idx}" in form_data:
+            sec_copy[body_key] = form_data[f"section_body_{idx}"].strip()
+        updated_sections.append(sec_copy)
+
+    post.sections = updated_sections
+    session.flush()
+
+    version_num = _next_version_number(session, clinic_id, post_id)
+    PostVersionRepository(session).create_snapshot(
+        clinic_id,
+        post_id=post_id,
+        version=version_num,
+        snapshot=_snapshot_post(post),
+        reason="admin_edit",
+    )
+    session.commit()
+    return RedirectResponse(
+        url=f"/admin/clinics/{clinic_id}/posts/{post_id}",
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+
+
+@router.post("/clinics/{clinic_id}/posts/{post_id}/hold")
+def post_hold(
+    clinic_id: UUID,
+    post_id: UUID,
+    request: Request,
+    session: SessionDep,
+    csrf_token: str = Form(...),
+) -> RedirectResponse:
+    if _require_admin(request) is None:
+        return _redirect_login()
+    verify_csrf_token(request, csrf_token)
+
+    post_repo = PostRepository(session)
+    post = post_repo.get_by_id(clinic_id, post_id)
+    if post is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post not found")
+
+    if post.status == PostStatus.APPROVED.value:
+        post_repo.transition_status(clinic_id, post_id, PostStatus.SCHEDULED)
+        post_repo.transition_status(clinic_id, post_id, PostStatus.ON_HOLD)
+    elif post.status in (PostStatus.SCHEDULED.value, PostStatus.PREVIEW_SENT.value):
+        post_repo.transition_status(clinic_id, post_id, PostStatus.ON_HOLD)
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Cannot hold post in status {post.status}",
+        )
+
+    session.commit()
+    return RedirectResponse(
+        url=f"/admin/clinics/{clinic_id}/posts/{post_id}",
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+
+
+@router.post("/clinics/{clinic_id}/posts/{post_id}/release")
+def post_release(
+    clinic_id: UUID,
+    post_id: UUID,
+    request: Request,
+    session: SessionDep,
+    csrf_token: str = Form(...),
+) -> RedirectResponse:
+    if _require_admin(request) is None:
+        return _redirect_login()
+    verify_csrf_token(request, csrf_token)
+
+    post_repo = PostRepository(session)
+    post = post_repo.get_by_id(clinic_id, post_id)
+    if post is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post not found")
+
+    if post.status == PostStatus.ON_HOLD.value:
+        post_repo.transition_status(clinic_id, post_id, PostStatus.SCHEDULED)
+    elif post.status == PostStatus.HELD_FOR_REVIEW.value:
+        post_repo.transition_status(clinic_id, post_id, PostStatus.APPROVED)
+        post_repo.transition_status(clinic_id, post_id, PostStatus.SCHEDULED)
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Cannot release post in status {post.status}",
+        )
+
+    run_at = datetime.now(UTC)
+    if post.plan_item_id is not None:
+        plan_item = PlanItemRepository(session).get_by_id(clinic_id, post.plan_item_id)
+        if plan_item is not None and plan_item.planned_slot is not None:
+            run_at = plan_item.planned_slot
+    enqueue_publish_post(
+        JobRepository(session),
+        clinic_id=clinic_id,
+        post_id=post_id,
+        run_at=run_at,
+        version=post.version,
+    )
+    session.commit()
+    return RedirectResponse(
+        url=f"/admin/clinics/{clinic_id}/posts/{post_id}",
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+
+
+@router.post("/clinics/{clinic_id}/posts/{post_id}/regenerate")
+def post_regenerate(
+    clinic_id: UUID,
+    post_id: UUID,
+    request: Request,
+    session: SessionDep,
+    csrf_token: str = Form(...),
+) -> RedirectResponse:
+    if _require_admin(request) is None:
+        return _redirect_login()
+    verify_csrf_token(request, csrf_token)
+
+    post = PostRepository(session).get_by_id(clinic_id, post_id)
+    if post is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post not found")
+
+    version_num = _next_version_number(session, clinic_id, post_id)
+    PostVersionRepository(session).create_snapshot(
+        clinic_id,
+        post_id=post_id,
+        version=version_num,
+        snapshot=_snapshot_post(post),
+        reason="admin_regenerate",
+    )
+
+    payload: dict[str, Any] = {"post_id": str(post_id)}
+    if post.plan_item_id is not None:
+        payload["plan_item_id"] = str(post.plan_item_id)
+
+    JobRepository(session).enqueue(
+        clinic_id=clinic_id,
+        job_type=DRAFT_POST_JOB_TYPE,
+        payload=payload,
+        idempotency_key=f"draft_post:{clinic_id}:{post_id}:regen:{uuid4().hex}",
+        run_at=datetime.now(UTC),
+    )
+    session.commit()
+    return RedirectResponse(
+        url=f"/admin/clinics/{clinic_id}/posts/{post_id}",
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+
+
+@router.get("/logs", response_class=HTMLResponse)
+def logs_view(
+    request: Request,
+    session: SessionDep,
+    clinic_id: UUID | None = None,
+) -> Response:
+    admin = _require_admin(request)
+    if admin is None:
+        return _redirect_login()
+
+    clinics = list_all_clinics(session)
+    cost_rows: list[dict[str, Any]] = []
+    for clinic in clinics:
+        cost_usd: Decimal = get_clinic_ai_cost_usd(session, clinic.id)
+        cost_rows.append({"clinic": clinic, "cost_usd": cost_usd})
+
+    selected_clinic = None
+    if clinic_id is not None:
+        selected_clinic = ClinicRepository(session).get_by_id(clinic_id)
+    elif clinics:
+        selected_clinic = clinics[0]
+
+    publish_logs: list[Any] = []
+    notifications: list[Any] = []
+    jobs: list[Any] = []
+    llm_usages: list[Any] = []
+
+    if selected_clinic is not None:
+        publish_logs = PublishLogRepository(session).list_for_clinic(selected_clinic.id)
+        notifications = NotificationRepository(session).list_for_clinic(selected_clinic.id)
+        jobs = JobRepository(session).list_for_clinic(selected_clinic.id)
+        llm_usages = LLMUsageRepository(session).list_for_clinic(selected_clinic.id)
+
+    return templates.TemplateResponse(
+        request=request,
+        name="logs.html",
+        context={
+            "admin": admin,
+            "csrf_token": generate_csrf_token(request),
+            "clinics": clinics,
+            "selected_clinic": selected_clinic,
+            "cost_rows": cost_rows,
+            "publish_logs": publish_logs,
+            "notifications": notifications,
+            "jobs": jobs,
+            "llm_usages": llm_usages,
+            "allowed_job_types": sorted(ALLOWED_MANUAL_JOB_TYPES),
+        },
+    )
+
+
+@router.post("/clinics/{clinic_id}/jobs/run-now")
+def run_job_now(
+    clinic_id: UUID,
+    request: Request,
+    session: SessionDep,
+    csrf_token: str = Form(...),
+    job_id: str | None = Form(default=None),
+    job_type: str | None = Form(default=None),
+    month: str | None = Form(default=None),
+    post_id: str | None = Form(default=None),
+) -> RedirectResponse:
+    if _require_admin(request) is None:
+        return _redirect_login()
+    verify_csrf_token(request, csrf_token)
+
+    if ClinicRepository(session).get_by_id(clinic_id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Clinic not found")
+
+    now = datetime.now(UTC)
+    if job_id:
+        rescheduled = reschedule_job_now(session, clinic_id, UUID(job_id), now=now)
+        if rescheduled is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
+    elif job_type:
+        if job_type not in ALLOWED_MANUAL_JOB_TYPES:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Unsupported job_type: {job_type}",
+            )
+        payload: dict[str, Any] = {}
+        if month:
+            payload["month"] = month.strip()
+        if post_id:
+            payload["post_id"] = post_id.strip()
+        JobRepository(session).enqueue(
+            clinic_id=clinic_id,
+            job_type=job_type,
+            payload=payload,
+            idempotency_key=f"admin_run_now:{job_type}:{clinic_id}:{uuid4().hex}",
+            run_at=now,
+        )
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Either job_id or job_type must be provided.",
+        )
+
+    session.commit()
+    return RedirectResponse(
+        url=f"/admin/logs?clinic_id={clinic_id}",
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+
+```
+
+app/admin/templates/clinic_form.html
+
+```html
+{% extends "base.html" %}
+{% block title %}{{ 'Edit Clinic' if mode == 'edit' else 'New Clinic' }}{% endblock %}
+{% block content %}
+<h1>{{ 'Edit Clinic' if mode == 'edit' else 'Onboard New Clinic' }}</h1>
+<div class="card">
+  {% if error %}
+  <div class="error">{{ error }}</div>
+  {% endif %}
+  <form method="post" action="{{ '/admin/clinics/' ~ clinic_id ~ '/edit' if mode == 'edit' else '/admin/clinics/new' }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+
+    <label for="name">Clinic Name</label>
+    <input id="name" name="name" type="text" required value="{{ form.get('name', '') }}">
+
+    <label for="niche">Niche</label>
+    <input id="niche" name="niche" type="text" required value="{{ form.get('niche', '') }}" placeholder="physiotherapy, dental">
+
+    <label for="city">City</label>
+    <input id="city" name="city" type="text" value="{{ form.get('city', '') }}">
+
+    <label for="state">State</label>
+    <input id="state" name="state" type="text" value="{{ form.get('state', '') }}">
+
+    <label for="country">Country</label>
+    <input id="country" name="country" type="text" value="{{ form.get('country', 'India') }}">
+
+    <label for="address">Address</label>
+    <input id="address" name="address" type="text" value="{{ form.get('address', '') }}">
+
+    <label for="phone">Phone (E.164)</label>
+    <input id="phone" name="phone" type="text" value="{{ form.get('phone', '') }}" placeholder="+919876543210">
+
+    <label for="website_url">Website URL</label>
+    <input id="website_url" name="website_url" type="text" value="{{ form.get('website_url', '') }}" placeholder="[https://example.com](https://example.com)">
+
+    <label for="whatsapp_number">WhatsApp Number (E.164)</label>
+    <input id="whatsapp_number" name="whatsapp_number" type="text" value="{{ form.get('whatsapp_number', '') }}" placeholder="+919876543210">
+
+    <label>
+      <input type="checkbox" name="whatsapp_consent" {% if form.get('whatsapp_consent') %}checked{% endif %}>
+      WhatsApp consent obtained
+    </label>
+
+    <label for="timezone">Timezone (IANA)</label>
+    <input id="timezone" name="timezone" type="text" value="{{ form.get('timezone', 'Asia/Kolkata') }}">
+
+    <label for="posting_days">Posting Days (comma-separated, e.g. mon,thu)</label>
+    <input id="posting_days" name="posting_days" type="text" value="{{ form.get('posting_days', 'mon,thu') }}">
+
+    <label for="posting_time">Posting Time (HH:MM 24h)</label>
+    <input id="posting_time" name="posting_time" type="text" value="{{ form.get('posting_time', '09:00') }}">
+
+    <label for="posts_per_month">Posts per Month</label>
+    <input id="posts_per_month" name="posts_per_month" type="number" min="1" max="31" value="{{ form.get('posts_per_month', 4) }}">
+
+    <label for="tone">Tone</label>
+    <input id="tone" name="tone" type="text" value="{{ form.get('tone', '') }}">
+
+    <label for="avoid_list">Avoid List (comma-separated)</label>
+    <input id="avoid_list" name="avoid_list" type="text" value="{{ form.get('avoid_list', '') }}">
+
+    <h3>Common Patient Questions (5 required)</h3>
+    {% for idx in range(1, 6) %}
+    <label for="question_{{ idx }}">Question {{ idx }}</label>
+    <input id="question_{{ idx }}" name="question_{{ idx }}" type="text" required value="{{ form.get('question_' ~ idx, '') }}">
+    {% endfor %}
+
+    <h3>Publishing Bridge</h3>
+    <label for="bridge_url">Bridge URL (https://)</label>
+    <input id="bridge_url" name="bridge_url" type="text" value="{{ form.get('bridge_url', '') }}">
+
+    <label for="bridge_secret">Bridge Secret {% if mode == 'edit' %}(leave blank to keep existing){% endif %}</label>
+    <input id="bridge_secret" name="bridge_secret" type="password" value="">
+
+    <div style="margin-top:1.25rem;">
+      <button type="submit" class="btn btn-primary">{{ 'Save Changes' if mode == 'edit' else 'Create Clinic' }}</button>
+      <a href="/admin/clinics" class="btn">Cancel</a>
+    </div>
+  </form>
+</div>
+
+{% if mode == 'edit' and clinic_id %}
+<div class="card">
+  <h2>Website Branding</h2>
+  {% if branding_cloned %}
+  <p style="color:#065f46;font-weight:600;">Website branding cloned and saved successfully.</p>
+  {% endif %}
+  {% if branding_error %}
+  <div class="error">{{ branding_error }}</div>
+  {% endif %}
+  {% if branding %}
+  <p>
+    <strong>Status:</strong> Cloned &middot;
+    <strong>Brand Color:</strong>
+    <span style="display:inline-block;width:14px;height:14px;vertical-align:middle;border-radius:3px;background:{{ branding.get('brand_color', '#0f766e') }};"></span>
+    <code>{{ branding.get('brand_color', '#0f766e') }}</code>
+  </p>
+  {% else %}
+  <p>No website branding cloned yet. Published posts will use the default minimal layout.</p>
+  {% endif %}
+  <form method="post" action="/admin/clinics/{{ clinic_id }}/clone-branding">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button type="submit" class="btn">Clone Website Branding</button>
+  </form>
+</div>
+{% endif %}
+{% endblock %}
+
+```
+
+app/admin/templates/post_detail.html
+
+```html
+{% extends "base.html" %}
+{% block title %}{{ post.title }}{% endblock %}
+{% block content %}
+<p><a href="/admin/clinics/{{ clinic.id }}/posts">&larr; Back to Posts</a></p>
+<h1>{{ post.title }} <span class="badge">{{ post.status }}</span></h1>
+
+<div class="card">
+  <h2>Actions</h2>
+  {% if can_hold %}
+  <form class="inline-form" method="post" action="/admin/clinics/{{ clinic.id }}/posts/{{ post.id }}/hold">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button type="submit" class="btn btn-danger">Hold Post</button>
+  </form>
+  {% endif %}
+  {% if can_release %}
+  <form class="inline-form" method="post" action="/admin/clinics/{{ clinic.id }}/posts/{{ post.id }}/release">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button type="submit" class="btn btn-primary">Release Post</button>
+  </form>
+  {% endif %}
+  <form class="inline-form" method="post" action="/admin/clinics/{{ clinic.id }}/posts/{{ post.id }}/regenerate">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button type="submit" class="btn">Regenerate Draft</button>
+  </form>
+</div>
+
+<div class="card">
+  <h2>Quality Scorecard</h2>
+  {% if post.scorecard %}
+  <table>
+    <tbody>
+      {% for key, val in post.scorecard.items() %}
+      <tr>
+        <th>{{ key }}</th>
+        <td>{{ val }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p>No scorecard recorded yet.</p>
+  {% endif %}
+</div>
+
+<div class="card">
+  <h2>Article Preview</h2>
+  <article>
+    <h3>{{ post.title }}</h3>
+    {% for section in post.sections or [] %}
+      <h4>{{ section.get('h2') or section.get('heading') or '' }}</h4>
+      <p style="white-space:pre-wrap;">{{ section.get('body_markdown') or section.get('body') or '' }}</p>
+    {% endfor %}
+  </article>
+</div>
+
+<div class="card">
+  <h2>Edit Before Publishing</h2>
+  {% if is_editable %}
+  <form method="post" action="/admin/clinics/{{ clinic.id }}/posts/{{ post.id }}/edit">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label for="title">Title</label>
+    <input id="title" name="title" type="text" required value="{{ post.title }}">
+
+    {% for section in post.sections or [] %}
+      <label for="section_h2_{{ loop.index0 }}">Section {{ loop.index }} Heading</label>
+      <input id="section_h2_{{ loop.index0 }}" name="section_h2_{{ loop.index0 }}" type="text" value="{{ section.get('h2') or section.get('heading') or '' }}">
+      <label for="section_body_{{ loop.index0 }}">Section {{ loop.index }} Body</label>
+      <div class="editor-toolbar" data-target="section_body_{{ loop.index0 }}" style="display:flex;gap:6px;flex-wrap:wrap;margin:6px 0;">
+        <button type="button" class="btn" data-action="bold"><strong>B</strong></button>
+        <button type="button" class="btn" data-action="italic"><em>I</em></button>
+        <button type="button" class="btn" data-action="link">Link</button>
+        <button type="button" class="btn" data-action="list">Bullet List</button>
+        <button type="button" class="btn" data-action="image">Insert Image</button>
+      </div>
+      <textarea id="section_body_{{ loop.index0 }}" name="section_body_{{ loop.index0 }}" rows="6">{{ section.get('body_markdown') or section.get('body') or '' }}</textarea>
+    {% endfor %}
+
+    <div style="margin-top:1rem;">
+      <button type="submit" class="btn btn-primary">Save Edit</button>
+    </div>
+  </form>
+  {% else %}
+  <p>This post is already published and cannot be edited here.</p>
+  {% endif %}
+</div>
+
+<div class="card">
+  <h2>Version History</h2>
+  {% if versions %}
+  <ul>
+    {% for v in versions %}
+    <li>v{{ v.version }} — {{ v.reason }} ({{ v.created_at }})</li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p>No versions recorded yet.</p>
+  {% endif %}
+</div>
+
+{% if is_editable %}
+<script>
+(function () {
+  function escapeAttr(str) {
+    return str.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  }
+
+  function wrapSelection(textarea, prefix, suffix, placeholder) {
+    var start = textarea.selectionStart;
+    var end = textarea.selectionEnd;
+    var selected = textarea.value.substring(start, end) || placeholder;
+    var replacement = prefix + selected + suffix;
+    textarea.value = textarea.value.substring(0, start) + replacement + textarea.value.substring(end);
+    textarea.focus();
+    textarea.selectionStart = start + prefix.length;
+    textarea.selectionEnd = start + prefix.length + selected.length;
+  }
+
+  document.querySelectorAll(".editor-toolbar").forEach(function (toolbar) {
+    var targetId = toolbar.getAttribute("data-target");
+    var textarea = document.getElementById(targetId);
+    if (!textarea) return;
+
+    toolbar.addEventListener("click", function (event) {
+      var btn = event.target.closest("button[data-action]");
+      if (!btn) return;
+      var action = btn.getAttribute("data-action");
+
+      if (action === "bold") {
+        wrapSelection(textarea, "<strong>", "</strong>", "bold text");
+      } else if (action === "italic") {
+        wrapSelection(textarea, "<em>", "</em>", "italic text");
+      } else if (action === "link") {
+        var href = window.prompt("Enter link URL (https://...):");
+        if (!href || !/^https?:\/\//i.test(href.trim())) return;
+        wrapSelection(textarea, '<a href="' + escapeAttr(href.trim()) + '">', "</a>", "link text");
+      } else if (action === "list") {
+        wrapSelection(textarea, "<ul>\n  <li>", "</li>\n</ul>", "List item");
+      } else if (action === "image") {
+        var imgUrl = window.prompt("Enter image URL (https://...):");
+        if (!imgUrl || !/^https:\/\//i.test(imgUrl.trim())) {
+          if (imgUrl) window.alert("Image URL must start with https://");
+          return;
+        }
+        var alt = window.prompt("Enter image alt text:") || "";
+        var alignRaw = (window.prompt("Alignment (full, center, left, right):", "center") || "center").trim().toLowerCase();
+        var align = ["full", "center", "left", "right"].indexOf(alignRaw) >= 0 ? alignRaw : "center";
+        var safeUrl = escapeAttr(imgUrl.trim());
+        var safeAlt = escapeAttr(alt.trim());
+        var captionHtml = safeAlt ? "<figcaption>" + safeAlt + "</figcaption>" : "";
+        var snippet = '\n\n<figure class="blog-img blog-img-' + align + '"><img src="' + safeUrl + '" alt="' + safeAlt + '" />' + captionHtml + "</figure>\n\n";
+        wrapSelection(textarea, snippet, "", "");
+      }
+    });
+  });
+})();
+</script>
+{% endif %}
+{% endblock %}
+
+```
+
+publish/publisher.py
+
+```python
+"""Publisher protocol and HMAC-signed bridge client for clinic blogs."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import math
+import secrets
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass, field
+from typing import Protocol
+from uuid import UUID
+
+from app.clinic_profile import decrypt_bridge_secret
+
+DEFAULT_TIMEOUT_SECONDS = 15.0
+MAX_PAYLOAD_BYTES = 1_048_576
+
+
+class BridgeRequestError(Exception):
+    """Base error for bridge communication failures."""
+
+
+class BridgeAuthError(BridgeRequestError):
+    """Raised when the bridge rejects authentication or request headers."""
+
+
+class BridgeHttpError(BridgeRequestError):
+    """Raised when the bridge returns an unexpected HTTP status or payload."""
+
+    def __init__(self, status_code: int, message: str) -> None:
+        self.status_code = status_code
+        super().__init__(f"HTTP {status_code}: {message}")
+
+
+@dataclass(frozen=True)
+class FaqEntry:
+    """Question and answer pair for FAQPage structured data."""
+
+    question: str
+    answer: str
+
+
+@dataclass(frozen=True)
+class PublishPayload:
+    """Payload sent to publish or update a blog article on a clinic site."""
+
+    slug: str
+    title: str
+    meta_description: str
+    body_html: str
+    canonical_url: str | None = None
+    faqs: list[FaqEntry] = field(default_factory=list)
+    published_at: str | None = None
+    author_name: str | None = None
+    branding: dict[str, str] | None = None
+
+
+@dataclass(frozen=True)
+class PublishResult:
+    """Result returned after publishing or updating an article."""
+
+    slug: str
+    url: str
+    action: str
+    ok: bool = True
+
+
+@dataclass(frozen=True)
+class UnpublishResult:
+    """Result returned after unpublishing an article."""
+
+    slug: str
+    removed: bool
+    ok: bool = True
+
+
+@dataclass(frozen=True)
+class VerifyResult:
+    """Result returned when verifying a published article."""
+
+    slug: str
+    url: str
+    exists: bool
+    status_code: int | None = None
+
+
+class ClinicBridgeRecord(Protocol):
+    """Protocol for a clinic record carrying bridge URL and encrypted secret."""
+
+    @property
+    def bridge_url(self) -> str | None: ...
+
+    @property
+    def bridge_secret_encrypted(self) -> str | None: ...
+
+
+class ClinicReader(Protocol):
+    """Minimal protocol for reading a clinic record by ID."""
+
+    def get_by_id(self, clinic_id: UUID) -> ClinicBridgeRecord | None:
+        """Return clinic record for clinic_id if it exists."""
+        ...
+
+
+class Publisher(Protocol):
+    """Interface for publishing, updating, unpublishing, and verifying posts."""
+
+    def publish(self, payload: PublishPayload) -> PublishResult:
+        """Publish a new article."""
+        ...
+
+    def update(self, payload: PublishPayload) -> PublishResult:
+        """Update an existing published article."""
+        ...
+
+    def unpublish(self, slug: str) -> UnpublishResult:
+        """Remove a published article and update index/sitemap."""
+        ...
+
+    def verify(self, slug: str) -> VerifyResult:
+        """Verify that a published article is live."""
+        ...
+
+
+def build_canonical_signing_message(
+    method: str,
+    path: str,
+    timestamp: str,
+    nonce: str,
+    raw_body: bytes,
+) -> bytes:
+    """Build canonical HMAC message: METHOD\\nPATH\\nTIMESTAMP\\nNONCE\\n + raw_body."""
+    normalized_path = path if path else "/"
+    prefix = f"{method.upper()}\n{normalized_path}\n{timestamp}\n{nonce}\n".encode()
+    return prefix + raw_body
+
+
+def sign_payload(
+    secret: str,
+    raw_body: bytes,
+    *,
+    method: str = "POST",
+    path: str = "/",
+    timestamp: str = "",
+    nonce: str = "",
+) -> str:
+    """Compute hex-encoded HMAC-SHA256 over canonical request metadata + raw body."""
+    message = build_canonical_signing_message(method, path, timestamp, nonce, raw_body)
+    return hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest()
+
+
+class BridgePublisher:
+    """HTTP client that signs JSON requests with HMAC-SHA256 for bridge.php."""
+
+    def __init__(
+        self,
+        bridge_url: str,
+        bridge_secret: str,
+        clinic_id: UUID | None = None,
+        timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+    ) -> None:
+        cleaned_url = bridge_url.strip()
+        if not cleaned_url:
+            raise ValueError("bridge_url must not be empty")
+        parsed = urllib.parse.urlparse(cleaned_url)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+            raise ValueError("bridge_url must use http or https scheme and include a host")
+        if not bridge_secret:
+            raise ValueError("bridge_secret must not be empty")
+        if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+            raise ValueError("timeout_seconds must be a positive finite number")
+        self.bridge_url = cleaned_url
+        self._bridge_path = parsed.path or "/"
+        self._bridge_secret = bridge_secret
+        self.clinic_id = clinic_id
+        self.timeout_seconds = float(timeout_seconds)
+
+    def publish(self, payload: PublishPayload) -> PublishResult:
+        """Publish a new article via the clinic bridge."""
+        data = self._send_action("publish", self._serialize_payload(payload))
+        return PublishResult(
+            slug=str(data.get("slug", payload.slug)),
+            url=str(data.get("url", "")),
+            action=str(data.get("action", "publish")),
+            ok=bool(data.get("ok", True)),
+        )
+
+    def update(self, payload: PublishPayload) -> PublishResult:
+        """Update an existing article via the clinic bridge."""
+        data = self._send_action("update", self._serialize_payload(payload))
+        return PublishResult(
+            slug=str(data.get("slug", payload.slug)),
+            url=str(data.get("url", "")),
+            action=str(data.get("action", "update")),
+            ok=bool(data.get("ok", True)),
+        )
+
+    def unpublish(self, slug: str) -> UnpublishResult:
+        """Unpublish an article and remove it from index and sitemap."""
+        data = self._send_action("unpublish", {"slug": slug})
+        return UnpublishResult(
+            slug=str(data.get("slug", slug)),
+            removed=bool(data.get("removed", True)),
+            ok=bool(data.get("ok", True)),
+        )
+
+    def verify(self, slug: str) -> VerifyResult:
+        """Verify an article page exists via the bridge."""
+        data = self._send_action("verify", {"slug": slug})
+        raw_status = data.get("status_code")
+        status_code = int(raw_status) if isinstance(raw_status, int) else None
+        return VerifyResult(
+            slug=str(data.get("slug", slug)),
+            url=str(data.get("url", "")),
+            exists=bool(data.get("exists", False)),
+            status_code=status_code,
+        )
+
+    def _serialize_payload(self, payload: PublishPayload) -> dict[str, object]:
+        serialized: dict[str, object] = {
+            "slug": payload.slug,
+            "title": payload.title,
+            "meta_description": payload.meta_description,
+            "body_html": payload.body_html,
+            "faqs": [{"question": faq.question, "answer": faq.answer} for faq in payload.faqs],
+        }
+        if payload.canonical_url is not None:
+            serialized["canonical_url"] = payload.canonical_url
+        if payload.published_at is not None:
+            serialized["published_at"] = payload.published_at
+        if payload.author_name is not None:
+            serialized["author_name"] = payload.author_name
+        if payload.branding is not None:
+            serialized["branding"] = payload.branding
+        return serialized
+
+    def _send_action(self, action: str, body_fields: dict[str, object]) -> dict[str, object]:
+        envelope: dict[str, object] = {"action": action, **body_fields}
+        if self.clinic_id is not None:
+            envelope["clinic_id"] = str(self.clinic_id)
+
+        raw_body = json.dumps(envelope, separators=(",", ":")).encode("utf-8")
+        if len(raw_body) > MAX_PAYLOAD_BYTES:
+            raise BridgeRequestError(
+                f"Request payload exceeds maximum size of {MAX_PAYLOAD_BYTES} bytes"
+            )
+
+        method = "POST"
+        timestamp = str(int(time.time()))
+        nonce = secrets.token_hex(16)
+        signature = sign_payload(
+            self._bridge_secret,
+            raw_body,
+            method=method,
+            path=self._bridge_path,
+            timestamp=timestamp,
+            nonce=nonce,
+        )
+
+        headers = {
+            "Content-Type": "application/json; charset=utf-8",
+            "X-Signature": signature,
+            "X-Timestamp": timestamp,
+            "X-Nonce": nonce,
+        }
+        req = urllib.request.Request(
+            self.bridge_url,
+            data=raw_body,
+            headers=headers,
+            method=method,
+        )
+
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
+                status_code = resp.getcode()
+                response_bytes = resp.read()
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")
+            if exc.code in (401, 403):
+                raise BridgeAuthError(f"Bridge rejected request ({exc.code}): {detail}") from exc
+            raise BridgeHttpError(exc.code, detail) from exc
+        except urllib.error.URLError as exc:
+            raise BridgeRequestError(f"Bridge connection failed: {exc.reason}") from exc
+
+        if status_code < 200 or status_code >= 300:
+            raise BridgeHttpError(status_code, response_bytes.decode("utf-8", errors="replace"))
+
+        try:
+            parsed = json.loads(response_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise BridgeHttpError(status_code, "Bridge returned invalid JSON response") from exc
+
+        if not isinstance(parsed, dict):
+            raise BridgeHttpError(status_code, "Bridge response JSON must be an object")
+        return parsed
+
+
+def build_bridge_publisher_for_clinic(
+    clinic_repo: ClinicReader,
+    clinic_id: UUID,
+    timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+) -> BridgePublisher:
+    """Load clinic record by clinic_id and decrypt its bridge secret."""
+    clinic = clinic_repo.get_by_id(clinic_id)
+    if clinic is None:
+        raise ValueError(f"Clinic not found for clinic_id={clinic_id}")
+    if not clinic.bridge_url:
+        raise ValueError(f"Clinic {clinic_id} has no bridge_url configured")
+    if not clinic.bridge_secret_encrypted:
+        raise ValueError(f"Clinic {clinic_id} has no bridge_secret_encrypted configured")
+
+    secret = decrypt_bridge_secret(clinic.bridge_secret_encrypted)
+    return BridgePublisher(
+        bridge_url=clinic.bridge_url,
+        bridge_secret=secret,
+        clinic_id=clinic_id,
+        timeout_seconds=timeout_seconds,
+    )
+
+```
+
+publish/worker.py
+
+```python
+from __future__ import annotations
+
+import html
+import ipaddress
+import re
+import socket
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from html.parser import HTMLParser
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.db.models import (
+    Clinic,
+    Job,
+    Post,
+    PostStatus,
+)
+from app.db.repositories import (
+    ALLOWED_POST_TRANSITIONS,
+    ClinicRepository,
+    JobRepository,
+    NotificationRepository,
+    PublishLogRepository,
+)
+from publish.publisher import (
+    BridgeAuthError,
+    BridgeHttpError,
+    BridgeRequestError,
+    FaqEntry,
+    Publisher,
+    PublishPayload,
+    build_bridge_publisher_for_clinic,
+)
+from workers.registry import JobHandler, JobRegistry
+
+PUBLISH_POST_JOB_TYPE = "publish_post"
+SEND_PUBLISH_CONFIRMATION_JOB_TYPE = "send_publish_confirmation"
+SEND_PUBLISH_FAILURE_ALERT_JOB_TYPE = "send_publish_failure_alert"
+
+PUBLISH_CONFIRMATION_NOTIFICATION = "publish_confirmation"
+PUBLISH_FAILURE_ALERT_NOTIFICATION = "publish_failure_alert"
+
+# 5 minutes, 30 minutes, 2 hours
+PUBLISH_RETRY_DELAYS_SECONDS: tuple[int, ...] = (300, 1800, 7200)
+MAX_PUBLISH_RETRIES = len(PUBLISH_RETRY_DELAYS_SECONDS)
+
+MAX_VERIFY_REDIRECTS = 5
+MAX_VERIFY_BYTES = 1_048_576
+MAX_ERROR_MESSAGE_LENGTH = 500
+MAX_SLUG_LENGTH = 80
+
+_ALLOWED_VERIFY_SCHEMES: frozenset[str] = frozenset({"http", "https"})
+_REDIRECT_STATUS_CODES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
+_SLUG_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+_CONTROL_CHARS_PATTERN = re.compile(r"[\x00-\x1f\x7f]+")
+_SAFE_CLASS_PATTERN = re.compile(r"^[a-zA-Z0-9 _-]+$")
+_BLOCK_HTML_TAG_PATTERN = re.compile(r"^\s*<(?:figure|ul|ol|blockquote|p|table)\b", re.IGNORECASE)
+_ANY_SAFE_HTML_TAG_PATTERN = re.compile(
+    r"</?(?:figure|figcaption|img|strong|em|a|ul|ol|li|p|br|blockquote)\b",
+    re.IGNORECASE,
+)
+_SAFE_SECTION_TAGS: frozenset[str] = frozenset(
+    {
+        "p",
+        "h3",
+        "h4",
+        "ul",
+        "ol",
+        "li",
+        "strong",
+        "em",
+        "a",
+        "br",
+        "blockquote",
+        "figure",
+        "figcaption",
+        "img",
+    }
+)
+_VOID_SECTION_TAGS: frozenset[str] = frozenset({"br", "img"})
+
+_ELIGIBLE_PUBLISH_STATUSES: frozenset[PostStatus] = frozenset(
+    {PostStatus.SCHEDULED, PostStatus.PREVIEW_SENT}
+)
+
+PublisherFactory = Callable[[Session, uuid.UUID], Publisher]
+NowFn = Callable[[], datetime]
+
+
+class LivePageVerificationError(RuntimeError):
+    """Raised when the published live page fails HTTP, title, or canonical checks."""
+
+
+@dataclass(frozen=True, slots=True)
+class LivePageVerificationResult:
+    final_url: str
+    status_code: int
+    title: str
+    canonical_url: str
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        return None
+
+
+class _HeadMetadataParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._in_head = False
+        self._in_title = False
+        self._title_captured = False
+        self._title_parts: list[str] = []
+        self.canonical_href: str | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        lower_tag = tag.lower()
+        if lower_tag == "head":
+            self._in_head = True
+            return
+        if not self._in_head:
+            return
+        if lower_tag == "title" and not self._title_captured:
+            self._in_title = True
+            return
+        if lower_tag == "link" and self.canonical_href is None:
+            attr_map = {k.lower(): (v or "") for k, v in attrs}
+            rel_tokens = attr_map.get("rel", "").lower().split()
+            if "canonical" in rel_tokens and attr_map.get("href"):
+                self.canonical_href = attr_map["href"].strip()
+
+    def handle_endtag(self, tag: str) -> None:
+        lower_tag = tag.lower()
+        if lower_tag == "title" and self._in_title:
+            self._in_title = False
+            self._title_captured = True
+        elif lower_tag == "head":
+            self._in_head = False
+            self._in_title = False
+
+    def handle_data(self, data: str) -> None:
+        if self._in_head and self._in_title:
+            self._title_parts.append(data)
+
+    @property
+    def title(self) -> str:
+        return _normalize_whitespace("".join(self._title_parts))
+
+
+class _SafeSectionHTMLSanitizer(HTMLParser):
+    """Sanitize editor-supplied HTML fragments while allowing safe figures/images."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._parts: list[str] = []
+        self._skip_depth = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        lower = tag.lower()
+        if lower in {"script", "style", "iframe", "object", "embed"}:
+            self._skip_depth += 1
+            return
+        if self._skip_depth > 0 or lower not in _SAFE_SECTION_TAGS:
+            return
+
+        safe_attrs: list[str] = []
+        if lower == "a":
+            for k, v in attrs:
+                if k.lower() == "href" and v:
+                    cleaned = v.strip()
+                    parsed = urllib.parse.urlsplit(cleaned)
+                    if parsed.scheme.lower() in {"http", "https", "mailto"} or (
+                        cleaned.startswith("/") and not cleaned.startswith("//")
+                    ):
+                        safe_attrs.append(f'href="{html.escape(cleaned, quote=True)}"')
+                        if parsed.scheme.lower() in {"http", "https"}:
+                            safe_attrs.append('rel="noopener noreferrer"')
+        elif lower == "img":
+            has_valid_src = False
+            for k, v in attrs:
+                name = k.lower()
+                val = (v or "").strip()
+                if name == "src" and val:
+                    parsed = urllib.parse.urlsplit(val)
+                    if parsed.scheme.lower() in {"http", "https"} and parsed.netloc:
+                        safe_attrs.append(f'src="{html.escape(val, quote=True)}"')
+                        has_valid_src = True
+                elif name == "alt":
+                    safe_attrs.append(f'alt="{html.escape(val, quote=True)}"')
+                elif name == "class" and _SAFE_CLASS_PATTERN.fullmatch(val):
+                    safe_attrs.append(f'class="{html.escape(val, quote=True)}"')
+            if not has_valid_src:
+                return
+        elif lower in {"figure", "figcaption"}:
+            for k, v in attrs:
+                val = (v or "").strip()
+                if k.lower() == "class" and _SAFE_CLASS_PATTERN.fullmatch(val):
+                    safe_attrs.append(f'class="{html.escape(val, quote=True)}"')
+
+        attr_str = (" " + " ".join(safe_attrs)) if safe_attrs else ""
+        self._parts.append(f"<{lower}{attr_str}>")
+
+    def handle_endtag(self, tag: str) -> None:
+        lower = tag.lower()
+        if lower in {"script", "style", "iframe", "object", "embed"}:
+            if self._skip_depth > 0:
+                self._skip_depth -= 1
+            return
+        if self._skip_depth > 0 or lower not in _SAFE_SECTION_TAGS or lower in _VOID_SECTION_TAGS:
+            return
+        self._parts.append(f"</{lower}>")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth == 0:
+            self._parts.append(html.escape(data))
+
+    @property
+    def output(self) -> str:
+        return "".join(self._parts)
+
+
+def _sanitize_section_html(raw_html: str) -> str:
+    sanitizer = _SafeSectionHTMLSanitizer()
+    sanitizer.feed(raw_html)
+    sanitizer.close()
+    return sanitizer.output
+
+
+def _normalize_whitespace(text: str) -> str:
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _sanitize_error_message(
+    message: str,
+    *,
+    max_length: int = MAX_ERROR_MESSAGE_LENGTH,
+) -> str:
+    cleaned = _CONTROL_CHARS_PATTERN.sub(" ", message).strip()
+    if len(cleaned) > max_length:
+        return cleaned[:max_length]
+    return cleaned
+
+
+def _normalize_url(url: str) -> str:
+    parsed = urllib.parse.urlsplit(url.strip())
+    scheme = parsed.scheme.lower()
+    netloc = parsed.netloc.lower()
+    path = parsed.path.rstrip("/") or "/"
+    return urllib.parse.urlunsplit((scheme, netloc, path, parsed.query, ""))
+
+
+def _is_disallowed_ip(ip_str: str) -> bool:
+    ip = ipaddress.ip_address(ip_str)
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return (
+        ip.is_loopback
+        or ip.is_link_local
+        or ip.is_private
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
+def _validate_verify_url(url: str, *, allow_private_hosts: bool) -> None:
+    parsed = urllib.parse.urlsplit(url.strip())
+    scheme = parsed.scheme.lower()
+    if scheme not in _ALLOWED_VERIFY_SCHEMES:
+        raise LivePageVerificationError(
+            f"Unsupported URL scheme {scheme!r} for live page verification: {url}"
+        )
+    hostname = parsed.hostname
+    if not hostname:
+        raise LivePageVerificationError(f"Live page URL missing hostname: {url}")
+
+    if allow_private_hosts:
+        return
+
+    port = parsed.port or (443 if scheme == "https" else 80)
+    try:
+        addr_infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise LivePageVerificationError(
+            f"Failed to resolve host {hostname!r} for {url}: {exc}"
+        ) from exc
+
+    if not addr_infos:
+        raise LivePageVerificationError(f"No DNS records found for host {hostname!r}")
+
+    for _family, _socktype, _proto, _canonname, sockaddr in addr_infos:
+        ip_str = str(sockaddr[0])
+        if _is_disallowed_ip(ip_str):
+            raise LivePageVerificationError(
+                f"Refusing to fetch disallowed non-public IP {ip_str} for {url}"
+            )
+
+
+def verify_live_page(
+    *,
+    url: str,
+    expected_title: str,
+    expected_canonical_url: str | None = None,
+    timeout_seconds: float = 15.0,
+    allow_private_hosts: bool = False,
+) -> LivePageVerificationResult:
+    """Fetch live URL (following validated redirects), expect 200, and check title/canonical."""
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    current_url = url.strip()
+    status_code = 0
+    final_url = current_url
+    raw_body = ""
+
+    for hop in range(MAX_VERIFY_REDIRECTS + 1):
+        _validate_verify_url(current_url, allow_private_hosts=allow_private_hosts)
+        request = urllib.request.Request(
+            current_url,
+            method="GET",
+            headers={"User-Agent": "ClinicBlogPublisherVerifier/1.0"},
+        )
+        try:
+            with opener.open(request, timeout=timeout_seconds) as response:
+                status_code = int(response.status)
+                final_url = str(response.geturl())
+                charset = response.headers.get_content_charset() or "utf-8"
+                raw_bytes = response.read(MAX_VERIFY_BYTES + 1)
+                if len(raw_bytes) > MAX_VERIFY_BYTES:
+                    raise LivePageVerificationError(
+                        f"Live page response exceeded {MAX_VERIFY_BYTES} bytes for {final_url}"
+                    )
+                raw_body = raw_bytes.decode(charset, errors="replace")
+                break
+        except urllib.error.HTTPError as exc:
+            if exc.code in _REDIRECT_STATUS_CODES:
+                location = exc.headers.get("Location") if exc.headers else None
+                if not location:
+                    raise LivePageVerificationError(
+                        f"Redirect HTTP {exc.code} missing Location header for {current_url}"
+                    ) from exc
+                if hop >= MAX_VERIFY_REDIRECTS:
+                    raise LivePageVerificationError(
+                        f"Exceeded maximum redirects ({MAX_VERIFY_REDIRECTS}) while verifying {url}"
+                    ) from exc
+                current_url = urllib.parse.urljoin(current_url, location.strip())
+                continue
+            raise LivePageVerificationError(
+                f"Live page returned HTTP {exc.code} for {current_url}"
+            ) from exc
+        except urllib.error.URLError as exc:
+            raise LivePageVerificationError(
+                f"Failed to fetch live page {current_url}: {exc.reason}"
+            ) from exc
+
+    if status_code != 200:
+        raise LivePageVerificationError(f"Expected HTTP 200 for {final_url}, got {status_code}")
+
+    parser = _HeadMetadataParser()
+    parser.feed(raw_body)
+    parser.close()
+
+    actual_title = parser.title
+    expected_title_norm = _normalize_whitespace(expected_title)
+    if not actual_title or expected_title_norm.lower() not in actual_title.lower():
+        raise LivePageVerificationError(
+            f"Live page title mismatch for {final_url}: "
+            f"expected {expected_title_norm!r}, got {actual_title!r}"
+        )
+
+    if not parser.canonical_href:
+        raise LivePageVerificationError(f"Live page missing canonical link tag at {final_url}")
+
+    resolved_canonical = urllib.parse.urljoin(final_url, parser.canonical_href)
+    target_canonical = expected_canonical_url or final_url
+    if _normalize_url(resolved_canonical) != _normalize_url(target_canonical):
+        raise LivePageVerificationError(
+            f"Live page canonical URL mismatch for {final_url}: "
+            f"expected {target_canonical!r}, got {resolved_canonical!r}"
+        )
+
+    return LivePageVerificationResult(
+        final_url=final_url,
+        status_code=status_code,
+        title=actual_title,
+        canonical_url=resolved_canonical,
+    )
+
+
+def _render_sections_to_html(sections: list[dict[str, Any]]) -> str:
+    parts: list[str] = []
+    for section in sections:
+        heading = str(section.get("heading") or section.get("h2") or "").strip()
+        body = str(
+            section.get("body") or section.get("body_markdown") or section.get("content") or ""
+        ).strip()
+        if heading:
+            parts.append(f"<h2>{html.escape(heading)}</h2>")
+        if body:
+            for paragraph in [p.strip() for p in body.split("\n\n") if p.strip()]:
+                if _ANY_SAFE_HTML_TAG_PATTERN.search(paragraph):
+                    sanitized = _sanitize_section_html(paragraph)
+                    if not sanitized:
+                        continue
+                    if _BLOCK_HTML_TAG_PATTERN.match(sanitized):
+                        parts.append(sanitized)
+                    else:
+                        parts.append(f"<p>{sanitized}</p>")
+                else:
+                    parts.append(f"<p>{html.escape(paragraph)}</p>")
+    return "\n".join(parts)
+
+
+def _validate_slug(slug: str) -> str:
+    if not slug or len(slug) > MAX_SLUG_LENGTH or not _SLUG_PATTERN.fullmatch(slug):
+        raise ValueError(
+            f"Invalid post slug {slug!r}: must match {_SLUG_PATTERN.pattern!r} "
+            f"and be at most {MAX_SLUG_LENGTH} characters"
+        )
+    return slug
+
+
+def _build_publish_payload(
+    *,
+    clinic: Clinic,
+    post: Post,
+    published_at: datetime,
+) -> PublishPayload:
+    validated_slug = _validate_slug(post.slug)
+    faqs = [
+        FaqEntry(
+            question=str(item.get("question") or "").strip(),
+            answer=str(item.get("answer") or "").strip(),
+        )
+        for item in (post.faqs or [])
+        if item.get("question") and item.get("answer")
+    ]
+    base_website = (clinic.website or "").rstrip("/")
+    canonical_url = f"{base_website}/blog/{validated_slug}" if base_website else None
+
+    branding: dict[str, str] | None = None
+    if isinstance(clinic.profile, dict):
+        raw_branding = clinic.profile.get("branding")
+        if isinstance(raw_branding, dict):
+            branding = {str(k): str(v) for k, v in raw_branding.items() if isinstance(v, str)}
+
+    return PublishPayload(
+        slug=validated_slug,
+        title=post.title,
+        meta_description=post.meta_description or "",
+        body_html=_render_sections_to_html(post.sections or []),
+        canonical_url=canonical_url,
+        faqs=faqs,
+        published_at=published_at.isoformat(),
+        author_name=clinic.name,
+        branding=branding,
+    )
+
+
+def _transition_post_status(post: Post, target: PostStatus) -> None:
+    current = PostStatus(post.status)
+    allowed = ALLOWED_POST_TRANSITIONS.get(current, frozenset())
+    if target not in allowed:
+        raise ValueError(f"Invalid post status transition: {current.value} -> {target.value}")
+    post.status = target.value
+
+
+def _default_publisher_factory(session: Session, clinic_id: uuid.UUID) -> Publisher:
+    return build_bridge_publisher_for_clinic(ClinicRepository(session), clinic_id)
+
+
+def enqueue_publish_post(
+    job_repo: JobRepository,
+    *,
+    clinic_id: uuid.UUID,
+    post_id: uuid.UUID,
+    run_at: datetime,
+    retry_count: int = 0,
+    version: int = 1,
+) -> Job:
+    if retry_count < 0:
+        raise ValueError(f"retry_count must be >= 0, got {retry_count}")
+    if version < 1:
+        raise ValueError(f"version must be >= 1, got {version}")
+    idempotency_key = (
+        f"publish_post:{clinic_id}:{post_id}:v{version}:retry:{retry_count}"
+        if retry_count > 0
+        else f"publish_post:{clinic_id}:{post_id}:v{version}"
+    )
+    return job_repo.enqueue(
+        clinic_id=clinic_id,
+        job_type=PUBLISH_POST_JOB_TYPE,
+        payload={"post_id": str(post_id), "retry_count": retry_count},
+        run_at=run_at,
+        idempotency_key=idempotency_key,
+    )
+
+
+def _handle_publish_failure(
+    *,
+    session: Session,
+    clinic_id: uuid.UUID,
+    post: Post,
+    retry_count: int,
+    error_message: str,
+    now: datetime,
+) -> None:
+    publish_log_repo = PublishLogRepository(session)
+    job_repo = JobRepository(session)
+    safe_error = _sanitize_error_message(error_message)
+
+    if retry_count < MAX_PUBLISH_RETRIES:
+        delay_seconds = PUBLISH_RETRY_DELAYS_SECONDS[retry_count]
+        next_retry = retry_count + 1
+        next_run_at = now + timedelta(seconds=delay_seconds)
+        publish_log_repo.create(
+            clinic_id,
+            post_id=post.id,
+            action="publish",
+            result="retry_scheduled",
+            detail={
+                "message": (
+                    f"Attempt {retry_count + 1} failed ({safe_error}); "
+                    f"retry {next_retry}/{MAX_PUBLISH_RETRIES} scheduled in {delay_seconds}s"
+                ),
+                "retry": next_retry,
+                "delay_seconds": delay_seconds,
+            },
+        )
+        enqueue_publish_post(
+            job_repo,
+            clinic_id=clinic_id,
+            post_id=post.id,
+            run_at=next_run_at,
+            retry_count=next_retry,
+            version=post.version,
+        )
+        return
+
+    _transition_post_status(post, PostStatus.FAILED)
+    publish_log_repo.create(
+        clinic_id,
+        post_id=post.id,
+        action="publish",
+        result="failed",
+        detail={"message": f"Exhausted {MAX_PUBLISH_RETRIES} retries: {safe_error}"},
+    )
+    NotificationRepository(session).create(
+        clinic_id,
+        post_id=post.id,
+        notification_type=PUBLISH_FAILURE_ALERT_NOTIFICATION,
+        status="queued",
+    )
+    job_repo.enqueue(
+        clinic_id=clinic_id,
+        job_type=SEND_PUBLISH_FAILURE_ALERT_JOB_TYPE,
+        payload={"post_id": str(post.id), "error": safe_error},
+        run_at=now,
+        idempotency_key=f"publish_failure_alert:{clinic_id}:{post.id}:v{post.version}",
+    )
+
+
+def make_publish_post_handler(
+    *,
+    publisher_factory: PublisherFactory = _default_publisher_factory,
+    now_fn: NowFn = lambda: datetime.now(UTC),
+    verify_timeout_seconds: float = 15.0,
+    allow_private_hosts: bool = False,
+) -> JobHandler:
+    """Create a JobHandler for publishing a scheduled post and verifying the live page."""
+
+    def handle_publish_post(session: Session, job: Job) -> None:
+        clinic_id = job.clinic_id
+        if clinic_id is None:
+            raise ValueError("publish_post job missing clinic_id")
+        raw_post_id = job.payload.get("post_id")
+        if not isinstance(raw_post_id, str):
+            raise ValueError("publish_post job payload missing string 'post_id'")
+        post_id = uuid.UUID(raw_post_id)
+        retry_count = int(job.payload.get("retry_count", 0))
+        if retry_count < 0:
+            raise ValueError(f"publish_post job retry_count must be >= 0, got {retry_count}")
+        now = now_fn()
+
+        clinic = session.execute(select(Clinic).where(Clinic.id == clinic_id)).scalar_one_or_none()
+        if clinic is None:
+            raise ValueError(f"Clinic {clinic_id} not found for publish_post job")
+
+        post = session.execute(
+            select(Post).where(Post.id == post_id, Post.clinic_id == clinic_id).with_for_update()
+        ).scalar_one_or_none()
+        if post is None:
+            raise ValueError(f"Post {post_id} not found for clinic {clinic_id} in publish_post job")
+
+        publish_log_repo = PublishLogRepository(session)
+
+        if clinic.paused:
+            publish_log_repo.create(
+                clinic_id,
+                post_id=post.id,
+                action="publish",
+                result="skipped",
+                detail={"message": "Clinic is paused"},
+            )
+            return
+
+        current_status = PostStatus(post.status)
+        if current_status not in _ELIGIBLE_PUBLISH_STATUSES:
+            publish_log_repo.create(
+                clinic_id,
+                post_id=post.id,
+                action="publish",
+                result="skipped",
+                detail={
+                    "message": (f"Post status is {current_status.value}; not eligible for publish")
+                },
+            )
+            return
+
+        payload = _build_publish_payload(clinic=clinic, post=post, published_at=now)
+        try:
+            publisher = publisher_factory(session, clinic_id)
+            publish_result = publisher.publish(payload)
+            if not publish_result.ok or not publish_result.url:
+                raise RuntimeError(f"Publisher returned non-ok result for slug {post.slug!r}")
+            verified = verify_live_page(
+                url=publish_result.url,
+                expected_title=post.title,
+                expected_canonical_url=payload.canonical_url or None,
+                timeout_seconds=verify_timeout_seconds,
+                allow_private_hosts=allow_private_hosts,
+            )
+        except (
+            BridgeHttpError,
+            BridgeRequestError,
+            BridgeAuthError,
+            LivePageVerificationError,
+            RuntimeError,
+        ) as exc:
+            _handle_publish_failure(
+                session=session,
+                clinic_id=clinic_id,
+                post=post,
+                retry_count=retry_count,
+                error_message=str(exc),
+                now=now,
+            )
+            return
+
+        if PostStatus(post.status) == PostStatus.SCHEDULED:
+            _transition_post_status(post, PostStatus.PREVIEW_SENT)
+        _transition_post_status(post, PostStatus.PUBLISHING)
+        post.public_url = verified.final_url
+        _transition_post_status(post, PostStatus.PUBLISHED)
+
+        publish_log_repo.create(
+            clinic_id,
+            post_id=post.id,
+            action="publish",
+            result="success",
+            detail={"public_url": verified.final_url},
+        )
+        NotificationRepository(session).create(
+            clinic_id,
+            post_id=post.id,
+            notification_type=PUBLISH_CONFIRMATION_NOTIFICATION,
+            status="queued",
+        )
+        JobRepository(session).enqueue(
+            clinic_id=clinic_id,
+            job_type=SEND_PUBLISH_CONFIRMATION_JOB_TYPE,
+            payload={"post_id": str(post.id), "public_url": verified.final_url},
+            run_at=now,
+            idempotency_key=f"publish_confirmation:{clinic_id}:{post.id}:v{post.version}",
+        )
+
+    return handle_publish_post
+
+
+def register_publish_worker(
+    registry: JobRegistry,
+    *,
+    publisher_factory: PublisherFactory = _default_publisher_factory,
+    now_fn: NowFn = lambda: datetime.now(UTC),
+    verify_timeout_seconds: float = 15.0,
+    allow_private_hosts: bool = False,
+) -> None:
+    registry.register(
+        PUBLISH_POST_JOB_TYPE,
+        make_publish_post_handler(
+            publisher_factory=publisher_factory,
+            now_fn=now_fn,
+            verify_timeout_seconds=verify_timeout_seconds,
+            allow_private_hosts=allow_private_hosts,
+        ),
+    )
+
+```
+
+bridge/bridge.php
+
+```php
+<?php
+declare(strict_types=1);
+
+ini_set('display_errors', '0');
+ini_set('display_startup_errors', '0');
+
+const MAX_REQUEST_BYTES = 1048576; // 1 MiB
+const MAX_TIMESTAMP_DRIFT_SECONDS = 300; // 5 minutes
+const SLUG_PATTERN = '/^[a-z0-9-]{3,80}$/';
+const ALLOWED_TAGS = '<p><h2><h3><h4><ul><ol><li><strong><em><a><br><blockquote><code><pre><table><thead><tbody><tr><th><td><figure><figcaption><img>';
+const DEFAULT_BRAND_COLOR = '#0f766e';
+
+function send_json(int $status, array $payload): never
+{
+    http_response_code($status);
+    header('Content-Type: application/json; charset=utf-8');
+    echo json_encode($payload, JSON_UNESCAPED_SLASHES);
+    exit;
+}
+
+function get_secret(): ?string
+{
+    $secretFile = getenv('CLINIC_BRIDGE_SECRET_FILE');
+    if (is_string($secretFile) && $secretFile !== '') {
+        if (!is_file($secretFile) || !is_readable($secretFile)) {
+            return null;
+        }
+        $content = file_get_contents($secretFile);
+        if ($content === false) {
+            return null;
+        }
+        $trimmed = trim($content);
+        return $trimmed !== '' ? $trimmed : null;
+    }
+
+    $envSecret = getenv('CLINIC_BRIDGE_SECRET');
+    if (is_string($envSecret) && trim($envSecret) !== '') {
+        return trim($envSecret);
+    }
+
+    return null;
+}
+
+function get_expected_clinic_id(): ?string
+{
+    $envClinicId = getenv('CLINIC_BRIDGE_CLINIC_ID');
+    if (is_string($envClinicId) && trim($envClinicId) !== '') {
+        return trim($envClinicId);
+    }
+    return null;
+}
+
+function get_docroot(): string
+{
+    $envRoot = getenv('CLINIC_BRIDGE_DOCROOT');
+    if (is_string($envRoot) && $envRoot !== '') {
+        $resolved = realpath($envRoot);
+        if ($resolved !== false) {
+            return $resolved;
+        }
+        return rtrim($envRoot, '/\\');
+    }
+
+    $serverRoot = $_SERVER['DOCUMENT_ROOT'] ?? '';
+    if (is_string($serverRoot) && $serverRoot !== '') {
+        $resolved = realpath($serverRoot);
+        if ($resolved !== false) {
+            return $resolved;
+        }
+        return rtrim($serverRoot, '/\\');
+    }
+
+    return __DIR__;
+}
+
+function get_nonce_dir(): string
+{
+    $envNonceDir = getenv('CLINIC_BRIDGE_NONCE_DIR');
+    if (is_string($envNonceDir) && $envNonceDir !== '') {
+        return rtrim($envNonceDir, '/\\');
+    }
+    return rtrim(sys_get_temp_dir(), '/\\') . DIRECTORY_SEPARATOR . 'clinic_bridge_nonces';
+}
+
+function get_state_dir(): string
+{
+    $envStateDir = getenv('CLINIC_BRIDGE_STATE_DIR');
+    if (is_string($envStateDir) && trim($envStateDir) !== '') {
+        return rtrim(trim($envStateDir), '/\\');
+    }
+    return get_nonce_dir();
+}
+
+function get_template_path(): string
+{
+    $envTemplate = getenv('CLINIC_BRIDGE_TEMPLATE');
+    if (is_string($envTemplate) && $envTemplate !== '' && is_file($envTemplate)) {
+        return $envTemplate;
+    }
+    return __DIR__ . DIRECTORY_SEPARATOR . 'template.html';
+}
+
+function get_base_url(): string
+{
+    $envBase = getenv('CLINIC_BRIDGE_BASE_URL');
+    if (is_string($envBase) && trim($envBase) !== '') {
+        $trimmed = rtrim(trim($envBase), '/');
+        if (!is_valid_http_url($trimmed)) {
+            send_json(500, ['ok' => false, 'error' => 'Invalid CLINIC_BRIDGE_BASE_URL']);
+        }
+        return $trimmed;
+    }
+
+    $host = $_SERVER['HTTP_HOST'] ?? '';
+    if (!is_string($host) || $host === '' || !preg_match('/^[a-z0-9.-]+(?::\d{1,5})?$/i', $host)) {
+        send_json(500, ['ok' => false, 'error' => 'Invalid or missing HTTP_HOST']);
+    }
+
+    $scheme = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https' : 'http';
+    return $scheme . '://' . $host;
+}
+
+function is_valid_http_url(string $url): bool
+{
+    if (preg_match('/[\x00-\x1F\x7F\s]/', $url) === 1) {
+        return false;
+    }
+    if (filter_var($url, FILTER_VALIDATE_URL) === false) {
+        return false;
+    }
+    $scheme = strtolower((string)parse_url($url, PHP_URL_SCHEME));
+    $host = (string)parse_url($url, PHP_URL_HOST);
+    return ($scheme === 'http' || $scheme === 'https') && $host !== '';
+}
+
+function is_valid_canonical_url(string $url, string $baseUrl): bool
+{
+    if (!is_valid_http_url($url)) {
+        return false;
+    }
+    $urlScheme = strtolower((string)parse_url($url, PHP_URL_SCHEME));
+    $urlHost = strtolower((string)parse_url($url, PHP_URL_HOST));
+    $urlPort = parse_url($url, PHP_URL_PORT);
+
+    $baseScheme = strtolower((string)parse_url($baseUrl, PHP_URL_SCHEME));
+    $baseHost = strtolower((string)parse_url($baseUrl, PHP_URL_HOST));
+    $basePort = parse_url($baseUrl, PHP_URL_PORT);
+
+    $effectiveUrlPort = $urlPort ?? ($urlScheme === 'https' ? 443 : 80);
+    $effectiveBasePort = $basePort ?? ($baseScheme === 'https' ? 443 : 80);
+
+    return $urlScheme === $baseScheme
+        && $urlHost === $baseHost
+        && $effectiveUrlPort === $effectiveBasePort;
+}
+
+function get_header_value(string $name): string
+{
+    $serverKey = 'HTTP_' . strtoupper(str_replace('-', '_', $name));
+    if (isset($_SERVER[$serverKey]) && is_string($_SERVER[$serverKey])) {
+        return trim($_SERVER[$serverKey]);
+    }
+    return '';
+}
+
+function validate_and_consume_nonce(string $nonce, int $now): bool
+{
+    if (!preg_match('/^[a-fA-F0-9]{16,128}$/', $nonce)) {
+        return false;
+    }
+
+    $dir = get_nonce_dir();
+    if (!is_dir($dir) && !mkdir($dir, 0700, true) && !is_dir($dir)) {
+        return false;
+    }
+
+    $storePath = $dir . DIRECTORY_SEPARATOR . 'nonces.json';
+    $fh = fopen($storePath, 'c+');
+    if ($fh === false) {
+        return false;
+    }
+
+    try {
+        if (!flock($fh, LOCK_EX)) {
+            return false;
+        }
+        rewind($fh);
+        $raw = stream_get_contents($fh);
+        $records = [];
+        if (is_string($raw) && trim($raw) !== '') {
+            $decoded = json_decode($raw, true);
+            if (is_array($decoded)) {
+                $records = $decoded;
+            }
+        }
+
+        $cutoff = $now - MAX_TIMESTAMP_DRIFT_SECONDS;
+        $pruned = [];
+        foreach ($records as $existingNonce => $ts) {
+            if (is_string($existingNonce) && is_int($ts) && $ts >= $cutoff) {
+                $pruned[$existingNonce] = $ts;
+            }
+        }
+
+        if (isset($pruned[$nonce])) {
+            return false;
+        }
+
+        $pruned[$nonce] = $now;
+        $encoded = json_encode($pruned, JSON_PRETTY_PRINT);
+        if ($encoded === false) {
+            return false;
+        }
+
+        ftruncate($fh, 0);
+        rewind($fh);
+        fwrite($fh, $encoded);
+        fflush($fh);
+        return true;
+    } finally {
+        flock($fh, LOCK_UN);
+        fclose($fh);
+    }
+}
+
+function is_valid_slug(string $slug): bool
+{
+    if (str_contains($slug, '/') || str_contains($slug, '\\') || str_contains($slug, '..')) {
+        return false;
+    }
+    return preg_match(SLUG_PATTERN, $slug) === 1;
+}
+
+function sanitize_href(string $rawHref): ?string
+{
+    $cleaned = preg_replace('/[\x00-\x20\x7F]+/', '', $rawHref);
+    if (!is_string($cleaned) || $cleaned === '') {
+        return null;
+    }
+
+    if (str_starts_with($cleaned, '/')) {
+        if (str_starts_with($cleaned, '//')) {
+            return null;
+        }
+        return $cleaned;
+    }
+
+    $colonPos = strpos($cleaned, ':');
+    if ($colonPos === false) {
+        return null;
+    }
+
+    $scheme = strtolower(substr($cleaned, 0, $colonPos));
+    if ($scheme === 'http' || $scheme === 'https') {
+        if (filter_var($cleaned, FILTER_VALIDATE_URL) === false) {
+            return null;
+        }
+        $parsedScheme = strtolower((string)parse_url($cleaned, PHP_URL_SCHEME));
+        $parsedHost = (string)parse_url($cleaned, PHP_URL_HOST);
+        if (($parsedScheme !== 'http' && $parsedScheme !== 'https') || $parsedHost === '') {
+            return null;
+        }
+        return $cleaned;
+    }
+
+    if ($scheme === 'mailto') {
+        $addr = substr($cleaned, $colonPos + 1);
+        if ($addr === '' || str_contains($addr, '?') || str_contains($addr, '#')) {
+            return null;
+        }
+        if (filter_var($addr, FILTER_VALIDATE_EMAIL) === false) {
+            return null;
+        }
+        return 'mailto:' . $addr;
+    }
+
+    return null;
+}
+
+function sanitize_html(string $html): string
+{
+    $stripped = strip_tags($html, ALLOWED_TAGS);
+    if (trim($stripped) === '') {
+        return '';
+    }
+
+    $dom = new DOMDocument();
+    $previousUseErrors = libxml_use_internal_errors(true);
+    $wrapped = '<!DOCTYPE html><html><body><div id="__root__">' . $stripped . '</div></body></html>';
+    $loaded = @$dom->loadHTML('<?xml encoding="utf-8" ?>' . $wrapped, LIBXML_HTML_NOIMPLIED | LIBXML_HTML_NODEFDTD);
+    libxml_clear_errors();
+    libxml_use_internal_errors($previousUseErrors);
+
+    if (!$loaded) {
+        return htmlspecialchars(strip_tags($html), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+    }
+
+    $xpath = new DOMXPath($dom);
+    foreach ($xpath->query('//script|//style|//iframe|//object|//embed|//form|//input|//meta|//link') ?: [] as $dangerous) {
+        if ($dangerous->parentNode !== null) {
+            $dangerous->parentNode->removeChild($dangerous);
+        }
+    }
+
+    foreach ($xpath->query('//@*') ?: [] as $attr) {
+        if (!$attr instanceof DOMAttr) {
+            continue;
+        }
+        $attrName = strtolower($attr->name);
+        $parentTag = $attr->ownerElement ? strtolower($attr->ownerElement->tagName) : '';
+        if (str_starts_with($attrName, 'on') || $attrName === 'style') {
+            $attr->ownerElement?->removeAttributeNode($attr);
+            continue;
+        }
+        if ($attrName === 'href') {
+            if ($parentTag !== 'a') {
+                $attr->ownerElement?->removeAttributeNode($attr);
+                continue;
+            }
+            $safeHref = sanitize_href($attr->value);
+            if ($safeHref === null) {
+                $attr->ownerElement?->removeAttributeNode($attr);
+                continue;
+            }
+            $attr->value = $safeHref;
+            $scheme = strtolower((string)parse_url($safeHref, PHP_URL_SCHEME));
+            if ($scheme === 'http' || $scheme === 'https') {
+                $attr->ownerElement?->setAttribute('rel', 'noopener noreferrer');
+            }
+            continue;
+        }
+        if ($attrName === 'src') {
+            if ($parentTag !== 'img') {
+                $attr->ownerElement?->removeAttributeNode($attr);
+                continue;
+            }
+            $cleanedSrc = trim($attr->value);
+            if (!is_valid_http_url($cleanedSrc)) {
+                $attr->ownerElement?->removeAttributeNode($attr);
+                continue;
+            }
+            $attr->value = $cleanedSrc;
+            continue;
+        }
+        if ($attrName === 'class') {
+            if (!in_array($parentTag, ['figure', 'figcaption', 'img'], true)
+                || preg_match('/^[a-zA-Z0-9 _-]+$/', $attr->value) !== 1) {
+                $attr->ownerElement?->removeAttributeNode($attr);
+            }
+            continue;
+        }
+        if ($attrName === 'alt') {
+            if ($parentTag !== 'img') {
+                $attr->ownerElement?->removeAttributeNode($attr);
+            }
+            continue;
+        }
+        if ($attrName === 'id' && $parentTag === 'div' && $attr->value === '__root__') {
+            continue;
+        }
+        if ($attrName !== 'rel' || $parentTag !== 'a') {
+            $attr->ownerElement?->removeAttributeNode($attr);
+        }
+    }
+
+    foreach ($xpath->query('//img') ?: [] as $imgNode) {
+        if ($imgNode instanceof DOMElement && !$imgNode->hasAttribute('src')) {
+            $imgNode->parentNode?->removeChild($imgNode);
+        }
+    }
+
+    $root = $dom->getElementById('__root__');
+    if ($root === null) {
+        return '';
+    }
+
+    $out = '';
+    foreach ($root->childNodes as $child) {
+        $out .= $dom->saveHTML($child);
+    }
+    return $out;
+}
+
+function sanitize_branding_fragment(string $html, bool $allowHeadTags): string
+{
+    if (trim($html) === '') {
+        return '';
+    }
+    $dom = new DOMDocument();
+    $previousUseErrors = libxml_use_internal_errors(true);
+    $wrapped = '<!DOCTYPE html><html><body><div id="__brand__">' . $html . '</div></body></html>';
+    $loaded = @$dom->loadHTML('<?xml encoding="utf-8" ?>' . $wrapped, LIBXML_HTML_NOIMPLIED | LIBXML_HTML_NODEFDTD);
+    libxml_clear_errors();
+    libxml_use_internal_errors($previousUseErrors);
+    if (!$loaded) {
+        return '';
+    }
+
+    $xpath = new DOMXPath($dom);
+    $blockedQuery = $allowHeadTags
+        ? '//script|//iframe|//object|//embed'
+        : '//script|//iframe|//object|//embed|//style|//link|//meta';
+    foreach ($xpath->query($blockedQuery) ?: [] as $node) {
+        $node->parentNode?->removeChild($node);
+    }
+
+    foreach ($xpath->query('//@*') ?: [] as $attr) {
+        if (!$attr instanceof DOMAttr) {
+            continue;
+        }
+        $name = strtolower($attr->name);
+        if (str_starts_with($name, 'on')) {
+            $attr->ownerElement?->removeAttributeNode($attr);
+            continue;
+        }
+        if ($name === 'href' || $name === 'src') {
+            $val = trim($attr->value);
+            $lower = strtolower($val);
+            if (str_starts_with($lower, 'javascript:') || str_starts_with($lower, 'vbscript:') || str_starts_with($lower, 'data:')) {
+                $attr->ownerElement?->removeAttributeNode($attr);
+            }
+        }
+    }
+
+    $root = $dom->getElementById('__brand__');
+    if ($root === null) {
+        return '';
+    }
+    $out = '';
+    foreach ($root->childNodes as $child) {
+        $out .= $dom->saveHTML($child);
+    }
+    return $out;
+}
+
+function sanitize_branding(mixed $rawBranding): array
+{
+    $result = [
+        'head_assets_html' => '',
+        'header_html' => '',
+        'footer_html' => '',
+        'brand_color' => DEFAULT_BRAND_COLOR,
+    ];
+    if (!is_array($rawBranding)) {
+        return $result;
+    }
+
+    $color = trim((string)($rawBranding['brand_color'] ?? ''));
+    if (preg_match('/^#[0-9a-fA-F]{6}$/', $color) === 1) {
+        $result['brand_color'] = strtolower($color);
+    }
+
+    if (isset($rawBranding['head_assets_html']) && is_string($rawBranding['head_assets_html'])) {
+        $result['head_assets_html'] = sanitize_branding_fragment($rawBranding['head_assets_html'], true);
+    }
+    if (isset($rawBranding['header_html']) && is_string($rawBranding['header_html'])) {
+        $result['header_html'] = sanitize_branding_fragment($rawBranding['header_html'], false);
+    }
+    if (isset($rawBranding['footer_html']) && is_string($rawBranding['footer_html'])) {
+        $result['footer_html'] = sanitize_branding_fragment($rawBranding['footer_html'], false);
+    }
+
+    return $result;
+}
+
+function encode_json_ld(array $data): string
+{
+    $flags = JSON_UNESCAPED_SLASHES
+        | JSON_UNESCAPED_UNICODE
+        | JSON_HEX_TAG
+        | JSON_HEX_AMP
+        | JSON_HEX_APOS
+        | JSON_HEX_QUOT;
+    $encoded = json_encode($data, $flags);
+    if ($encoded === false) {
+        send_json(500, ['ok' => false, 'error' => 'Failed to encode JSON-LD']);
+    }
+    return $encoded;
+}
+
+function build_json_ld(
+    string $title,
+    string $metaDescription,
+    string $canonicalUrl,
+    string $publishedAt,
+    string $authorName,
+    array $faqs
+): string {
+    $blogPosting = [
+        '@context' => '[https://schema.org](https://schema.org)',
+        '@type' => 'BlogPosting',
+        'headline' => $title,
+        'description' => $metaDescription,
+        'mainEntityOfPage' => [
+            '@type' => 'WebPage',
+            '@id' => $canonicalUrl,
+        ],
+        'url' => $canonicalUrl,
+        'datePublished' => $publishedAt,
+        'author' => [
+            '@type' => 'Organization',
+            'name' => $authorName,
+        ],
+    ];
+
+    $scripts = [
+        '<script type="application/ld+json">'
+        . encode_json_ld($blogPosting)
+        . '</script>',
+    ];
+
+    $faqEntities = [];
+    foreach ($faqs as $item) {
+        if (!is_array($item)) {
+            continue;
+        }
+        $q = trim((string)($item['question'] ?? ''));
+        $a = trim((string)($item['answer'] ?? ''));
+        if ($q !== '' && $a !== '') {
+            $faqEntities[] = [
+                '@type' => 'Question',
+                'name' => $q,
+                'acceptedAnswer' => [
+                    '@type' => 'Answer',
+                    'text' => $a,
+                ],
+            ];
+        }
+    }
+
+    if (count($faqEntities) > 0) {
+        $faqPage = [
+            '@context' => '[https://schema.org](https://schema.org)',
+            '@type' => 'FAQPage',
+            'mainEntity' => $faqEntities,
+        ];
+        $scripts[] = '<script type="application/ld+json">'
+            . encode_json_ld($faqPage)
+            . '</script>';
+    }
+
+    return implode("\n  ", $scripts);
+}
+
+function ensure_blog_dir(string $docroot): string
+{
+    $blogDir = $docroot . DIRECTORY_SEPARATOR . 'blog';
+    if (!is_dir($blogDir) && !mkdir($blogDir, 0755, true) && !is_dir($blogDir)) {
+        send_json(500, ['ok' => false, 'error' => 'Failed to create /blog directory']);
+    }
+    $resolvedBlog = realpath($blogDir);
+    if ($resolvedBlog === false) {
+        send_json(500, ['ok' => false, 'error' => 'Failed to resolve /blog directory']);
+    }
+    return $resolvedBlog;
+}
+
+function ensure_state_dir(): string
+{
+    $stateDir = get_state_dir();
+    if (!is_dir($stateDir) && !mkdir($stateDir, 0700, true) && !is_dir($stateDir)) {
+        send_json(500, ['ok' => false, 'error' => 'Failed to create state directory']);
+    }
+    $resolvedState = realpath($stateDir);
+    if ($resolvedState === false) {
+        send_json(500, ['ok' => false, 'error' => 'Failed to resolve state directory']);
+    }
+    return $resolvedState;
+}
+
+function acquire_manifest_lock(string $resolvedStateDir)
+{
+    $lockPath = $resolvedStateDir . DIRECTORY_SEPARATOR . '.posts_manifest.lock';
+    $fh = fopen($lockPath, 'c+');
+    if ($fh === false) {
+        send_json(500, ['ok' => false, 'error' => 'Failed to open manifest lock file']);
+    }
+    if (!flock($fh, LOCK_EX)) {
+        fclose($fh);
+        send_json(500, ['ok' => false, 'error' => 'Failed to acquire manifest lock']);
+    }
+    return $fh;
+}
+
+function release_manifest_lock($fh): void
+{
+    if (is_resource($fh)) {
+        flock($fh, LOCK_UN);
+        fclose($fh);
+    }
+}
+
+function resolve_post_dir(string $resolvedBlogDir, string $slug): string
+{
+    $targetDir = $resolvedBlogDir . DIRECTORY_SEPARATOR . $slug;
+    $parentReal = realpath(dirname($targetDir));
+    if ($parentReal === false || $parentReal !== $resolvedBlogDir) {
+        send_json(400, ['ok' => false, 'error' => 'Invalid slug path']);
+    }
+    return $targetDir;
+}
+
+function load_manifest_unlocked(string $resolvedStateDir): array
+{
+    $manifestPath = $resolvedStateDir . DIRECTORY_SEPARATOR . '.posts_manifest.json';
+    if (!is_file($manifestPath)) {
+        return [];
+    }
+    $raw = file_get_contents($manifestPath);
+    if ($raw === false) {
+        send_json(500, ['ok' => false, 'error' => 'Failed to read manifest']);
+    }
+    if (trim($raw) === '') {
+        return [];
+    }
+    $decoded = json_decode($raw, true);
+    if (!is_array($decoded)) {
+        send_json(500, ['ok' => false, 'error' => 'Corrupt manifest JSON']);
+    }
+    return $decoded;
+}
+
+function atomic_write_file(string $targetPath, string $content): void
+{
+    $dir = dirname($targetPath);
+    $tmpName = tempnam($dir, '.tmp_bridge_');
+    if ($tmpName === false) {
+        send_json(500, ['ok' => false, 'error' => 'Failed to create temporary file']);
+    }
+
+    $written = file_put_contents($tmpName, $content);
+    if ($written === false || $written !== strlen($content)) {
+        unlink($tmpName);
+        send_json(500, ['ok' => false, 'error' => 'Failed to write temporary file']);
+    }
+
+    chmod($tmpName, 0644);
+    if (!rename($tmpName, $targetPath)) {
+        unlink($tmpName);
+        send_json(500, ['ok' => false, 'error' => 'Failed to atomically replace target file']);
+    }
+}
+
+function save_manifest_and_feeds_unlocked(
+    string $resolvedStateDir,
+    string $resolvedBlogDir,
+    array $entries,
+    string $baseUrl
+): void {
+    $manifestPath = $resolvedStateDir . DIRECTORY_SEPARATOR . '.posts_manifest.json';
+    ksort($entries);
+    $encodedManifest = json_encode($entries, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
+    if ($encodedManifest === false) {
+        send_json(500, ['ok' => false, 'error' => 'Failed to encode manifest JSON']);
+    }
+    atomic_write_file($manifestPath, $encodedManifest);
+
+    $itemsHtml = [];
+    $sitemapUrls = [];
+    foreach ($entries as $slug => $meta) {
+        if (!is_array($meta)) {
+            continue;
+        }
+        $title = htmlspecialchars((string)($meta['title'] ?? $slug), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+        $desc = htmlspecialchars((string)($meta['description'] ?? ''), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+        $url = htmlspecialchars((string)($meta['url'] ?? ($baseUrl . '/blog/' . $slug . '/index.html')), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+        $itemsHtml[] = "      <li><a href=\"{$url}\">{$title}</a><p>{$desc}</p></li>";
+
+        $sitemapUrls[] = "  <url>\n    <loc>{$url}</loc>\n  </url>";
+    }
+
+    $indexHtml = "<!doctype html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <title>Clinic Blog</title>\n</head>\n<body>\n  <main>\n    <h1>Clinic Blog</h1>\n    <ul>\n"
+        . implode("\n", $itemsHtml)
+        . "\n    </ul>\n  </main>\n</body>\n</html>\n";
+    atomic_write_file($resolvedBlogDir . DIRECTORY_SEPARATOR . 'index.html', $indexHtml);
+
+    $sitemapXml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"[http://www.sitemaps.org/schemas/sitemap/0.9](http://www.sitemaps.org/schemas/sitemap/0.9)\">\n"
+        . implode("\n", $sitemapUrls)
+        . "\n</urlset>\n";
+    atomic_write_file($resolvedBlogDir . DIRECTORY_SEPARATOR . 'sitemap.xml', $sitemapXml);
+}
+
+function delete_directory_recursive(string $dir): void
+{
+    if (!is_dir($dir)) {
+        return;
+    }
+    $items = scandir($dir);
+    if ($items === false) {
+        send_json(500, ['ok' => false, 'error' => 'Failed to list directory contents']);
+    }
+    foreach ($items as $item) {
+        if ($item === '.' || $item === '..') {
+            continue;
+        }
+        $path = $dir . DIRECTORY_SEPARATOR . $item;
+        if (is_dir($path) && !is_link($path)) {
+            delete_directory_recursive($path);
+        } elseif (!unlink($path)) {
+            send_json(500, ['ok' => false, 'error' => 'Failed to remove file during cleanup']);
+        }
+    }
+    if (!rmdir($dir)) {
+        send_json(500, ['ok' => false, 'error' => 'Failed to remove directory during cleanup']);
+    }
+}
+
+if (($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'POST') {
+    send_json(405, ['ok' => false, 'error' => 'Method not allowed']);
+}
+
+$contentLengthHeader = $_SERVER['CONTENT_LENGTH'] ?? null;
+if (is_numeric($contentLengthHeader) && (int)$contentLengthHeader > MAX_REQUEST_BYTES) {
+    send_json(413, ['ok' => false, 'error' => 'Request body too large']);
+}
+
+$rawBody = file_get_contents('php://input');
+if ($rawBody === false) {
+    send_json(400, ['ok' => false, 'error' => 'Unable to read request body']);
+}
+if (strlen($rawBody) > MAX_REQUEST_BYTES) {
+    send_json(413, ['ok' => false, 'error' => 'Request body too large']);
+}
+
+$secret = get_secret();
+if ($secret === null) {
+    send_json(500, ['ok' => false, 'error' => 'Bridge secret not configured']);
+}
+
+$signature = get_header_value('X-Signature');
+$timestampRaw = get_header_value('X-Timestamp');
+$nonce = get_header_value('X-Nonce');
+
+if ($signature === '' || $timestampRaw === '' || $nonce === '') {
+    send_json(401, ['ok' => false, 'error' => 'Missing authentication headers']);
+}
+
+if (!preg_match('/^-?\d+$/', $timestampRaw)) {
+    send_json(401, ['ok' => false, 'error' => 'Invalid timestamp header']);
+}
+
+$now = time();
+$timestamp = (int)$timestampRaw;
+if (abs($now - $timestamp) > MAX_TIMESTAMP_DRIFT_SECONDS) {
+    send_json(401, ['ok' => false, 'error' => 'Timestamp outside allowed window']);
+}
+
+$method = strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'POST'));
+$requestUri = (string)($_SERVER['REQUEST_URI'] ?? '/');
+$requestPath = parse_url($requestUri, PHP_URL_PATH);
+$canonicalPath = (is_string($requestPath) && $requestPath !== '') ? $requestPath : '/';
+$canonicalSigningInput = $method . "\n" . $canonicalPath . "\n" . $timestampRaw . "\n" . $nonce . "\n" . $rawBody;
+
+$expectedSignature = hash_hmac('sha256', $canonicalSigningInput, $secret);
+if (!hash_equals($expectedSignature, strtolower($signature))) {
+    send_json(401, ['ok' => false, 'error' => 'Invalid signature']);
+}
+
+if (!validate_and_consume_nonce($nonce, $now)) {
+    send_json(409, ['ok' => false, 'error' => 'Nonce already used or invalid']);
+}
+
+$payload = json_decode($rawBody, true);
+if (!is_array($payload)) {
+    send_json(400, ['ok' => false, 'error' => 'Invalid JSON payload']);
+}
+
+$expectedClinicId = get_expected_clinic_id();
+if ($expectedClinicId !== null) {
+    $providedClinicId = $payload['clinic_id'] ?? null;
+    if (!is_string($providedClinicId) || trim($providedClinicId) === '' || !hash_equals($expectedClinicId, trim($providedClinicId))) {
+        send_json(403, ['ok' => false, 'error' => 'Invalid or missing clinic_id']);
+    }
+}
+
+$action = (string)($payload['action'] ?? '');
+$slug = (string)($payload['slug'] ?? '');
+
+if (!is_valid_slug($slug)) {
+    send_json(400, ['ok' => false, 'error' => 'Invalid slug format']);
+}
+
+$docroot = get_docroot();
+$resolvedBlogDir = ensure_blog_dir($docroot);
+$resolvedStateDir = ensure_state_dir();
+$baseUrl = get_base_url();
+$postDir = resolve_post_dir($resolvedBlogDir, $slug);
+$postIndexPath = $postDir . DIRECTORY_SEPARATOR . 'index.html';
+$publicUrl = $baseUrl . '/blog/' . $slug . '/index.html';
+
+if ($action === 'verify') {
+    $exists = is_file($postIndexPath);
+    send_json(200, [
+        'ok' => true,
+        'action' => 'verify',
+        'slug' => $slug,
+        'url' => $publicUrl,
+        'exists' => $exists,
+        'status_code' => $exists ? 200 : 404,
+    ]);
+}
+
+if ($action === 'unpublish') {
+    $lockHandle = acquire_manifest_lock($resolvedStateDir);
+    try {
+        delete_directory_recursive($postDir);
+        $entries = load_manifest_unlocked($resolvedStateDir);
+        $removed = isset($entries[$slug]);
+        unset($entries[$slug]);
+        save_manifest_and_feeds_unlocked($resolvedStateDir, $resolvedBlogDir, $entries, $baseUrl);
+    } finally {
+        release_manifest_lock($lockHandle);
+    }
+    send_json(200, [
+        'ok' => true,
+        'action' => 'unpublish',
+        'slug' => $slug,
+        'url' => $publicUrl,
+        'removed' => $removed || !is_file($postIndexPath),
+    ]);
+}
+
+if ($action !== 'publish' && $action !== 'update') {
+    send_json(400, ['ok' => false, 'error' => 'Unsupported action']);
+}
+
+$title = trim((string)($payload['title'] ?? ''));
+$metaDescription = trim((string)($payload['meta_description'] ?? ''));
+$bodyHtmlRaw = (string)($payload['body_html'] ?? '');
+$canonicalUrl = trim((string)($payload['canonical_url'] ?? ''));
+if ($canonicalUrl === '') {
+    $canonicalUrl = $publicUrl;
+} elseif (!is_valid_canonical_url($canonicalUrl, $baseUrl)) {
+    send_json(400, ['ok' => false, 'error' => 'Invalid canonical_url']);
+}
+$publishedAt = trim((string)($payload['published_at'] ?? ''));
+if ($publishedAt === '') {
+    $publishedAt = gmdate('c', $now);
+}
+$authorName = trim((string)($payload['author_name'] ?? ''));
+if ($authorName === '') {
+    $authorName = 'Clinic Editorial Team';
+}
+$faqs = is_array($payload['faqs'] ?? null) ? $payload['faqs'] : [];
+$branding = sanitize_branding($payload['branding'] ?? null);
+
+if ($title === '' || $bodyHtmlRaw === '') {
+    send_json(400, ['ok' => false, 'error' => 'title and body_html are required']);
+}
+
+$templatePath = get_template_path();
+$template = file_get_contents($templatePath);
+if ($template === false) {
+    send_json(500, ['ok' => false, 'error' => 'Failed to read template.html']);
+}
+
+if (!is_dir($postDir) && !mkdir($postDir, 0755, true) && !is_dir($postDir)) {
+    send_json(500, ['ok' => false, 'error' => 'Failed to create post directory']);
+}
+
+$cleanBodyHtml = sanitize_html($bodyHtmlRaw);
+$jsonLdHtml = build_json_ld(
+    $title,
+    $metaDescription,
+    $canonicalUrl,
+    $publishedAt,
+    $authorName,
+    $faqs
+);
+
+$rendered = strtr($template, [
+    '{{TITLE}}' => htmlspecialchars($title, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'),
+    '{{META_DESCRIPTION}}' => htmlspecialchars($metaDescription, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'),
+    '{{CANONICAL_URL}}' => htmlspecialchars($canonicalUrl, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'),
+    '{{BODY_HTML}}' => $cleanBodyHtml,
+    '{{JSON_LD}}' => $jsonLdHtml,
+    '{{HEAD_ASSETS}}' => $branding['head_assets_html'],
+    '{{HEADER_HTML}}' => $branding['header_html'],
+    '{{FOOTER_HTML}}' => $branding['footer_html'],
+    '{{BRAND_COLOR}}' => htmlspecialchars($branding['brand_color'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'),
+]);
+
+atomic_write_file($postIndexPath, $rendered);
+
+$lockHandle = acquire_manifest_lock($resolvedStateDir);
+try {
+    $entries = load_manifest_unlocked($resolvedStateDir);
+    $entries[$slug] = [
+        'slug' => $slug,
+        'title' => $title,
+        'description' => $metaDescription,
+        'url' => $publicUrl,
+    ];
+    save_manifest_and_feeds_unlocked($resolvedStateDir, $resolvedBlogDir, $entries, $baseUrl);
+} finally {
+    release_manifest_lock($lockHandle);
+}
+
+send_json(200, [
+    'ok' => true,
+    'action' => $action,
+    'slug' => $slug,
+    'url' => $publicUrl,
+]);
+
+```
+
+bridge/template.html
+
+```html
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{TITLE}}</title>
+  <meta name="description" content="{{META_DESCRIPTION}}">
+  <link rel="canonical" href="{{CANONICAL_URL}}">
+  {{HEAD_ASSETS}}
+  <style>
+    :root { --clinic-brand-color: {{BRAND_COLOR}}; }
+    main.clinic-blog-main { max-width: 780px; margin: 2rem auto; padding: 0 1rem; line-height: 1.7; }
+    main.clinic-blog-main h1, main.clinic-blog-main h2 { color: var(--clinic-brand-color); }
+    .blog-img { margin: 1.5rem 0; }
+    .blog-img img { max-width: 100%; height: auto; border-radius: 6px; display: block; }
+    .blog-img figcaption { font-size: 0.9rem; color: #4b5563; margin-top: 0.4rem; }
+    .blog-img-full img { width: 100%; }
+    .blog-img-center { text-align: center; }
+    .blog-img-center img { margin: 0 auto; }
+    .blog-img-left { float: left; max-width: 48%; margin: 0.5rem 1.25rem 1rem 0; }
+    .blog-img-right { float: right; max-width: 48%; margin: 0.5rem 0 1rem 1.25rem; }
+  </style>
+  {{JSON_LD}}
+</head>
+<body>
+  {{HEADER_HTML}}
+  <main class="clinic-blog-main">
+    <article>
+      <h1>{{TITLE}}</h1>
+      {{BODY_HTML}}
+    </article>
+  </main>
+  {{FOOTER_HTML}}
+</body>
+</html>
+
+```
+
+tests/test_branding_and_editor.py
+
+```python
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import socket
+import subprocess
+import time
+import urllib.request
+import uuid
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.branding import (
+    DEFAULT_BRAND_COLOR,
+    BrandingError,
+    fetch_website_html,
+    parse_branding_from_html,
+)
+from app.db.models import Clinic
+from app.db.session import create_db_engine, create_session_factory
+from app.main import create_app
+from publish.publisher import BridgePublisher, PublishPayload
+from publish.worker import _render_sections_to_html
+
+TEST_DB_URL = os.getenv("TEST_DATABASE_URL") or os.getenv("DATABASE_URL")
+
+
+def _get_session_factory() -> sessionmaker[Session]:
+    if not TEST_DB_URL:
+        pytest.skip("DATABASE_URL / TEST_DATABASE_URL not set")
+    engine = create_db_engine(TEST_DB_URL)
+    return create_session_factory(engine)
+
+
+def _find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def test_parse_branding_from_html_rewrites_urls_strips_scripts_and_extracts_color() -> None:
+    sample_html = """
+    <!doctype html>
+    <html>
+      <head>
+        <meta name="theme-color" content="#1A5F7A">
+        <link rel="stylesheet" href="/assets/site.css">
+        <link rel="stylesheet" href="[https://fonts.googleapis.com/css2?family=Inter](https://fonts.googleapis.com/css2?family=Inter)">
+        <style>body { font-family: Inter, sans-serif; }</style>
+      </head>
+      <body>
+        <header class="site-header" onclick="evil()">
+          <a href="/about"><img src="/img/logo.png" alt="Logo" onerror="alert(1)"></a>
+          <script>alert("xss-header")</script>
+        </header>
+        <main><p>Welcome</p></main>
+        <footer class="site-footer">
+          <a href="contact.html">Contact</a>
+          <script>alert("xss-footer")</script>
+        </footer>
+      </body>
+    </html>
+    """
+    branding = parse_branding_from_html(sample_html, "[https://clinic.example.com/blog/](https://clinic.example.com/blog/)")
+
+    assert branding["brand_color"] == "#1a5f7a"
+    assert 'href="[https://clinic.example.com/assets/site.css](https://clinic.example.com/assets/site.css)"' in branding["head_assets_html"]
+    assert "fonts.googleapis.com" in branding["head_assets_html"]
+    assert "<style>" in branding["head_assets_html"]
+
+    assert 'href="[https://clinic.example.com/about](https://clinic.example.com/about)"' in branding["header_html"]
+    assert 'src="[https://clinic.example.com/img/logo.png](https://clinic.example.com/img/logo.png)"' in branding["header_html"]
+    assert "<script>" not in branding["header_html"]
+    assert "onclick=" not in branding["header_html"]
+    assert "onerror=" not in branding["header_html"]
+
+    assert 'href="[https://clinic.example.com/blog/contact.html](https://clinic.example.com/blog/contact.html)"' in branding["footer_html"]
+    assert "<script>" not in branding["footer_html"]
+
+
+def test_parse_branding_nav_fallback_and_default_color() -> None:
+    sample_html = """
+    <html><head></head><body>
+      <nav><a href="/services">Services</a></nav>
+    </body></html>
+    """
+    branding = parse_branding_from_html(sample_html, "[https://dental.example.com](https://dental.example.com)")
+    assert branding["brand_color"] == DEFAULT_BRAND_COLOR
+    assert "<nav>" in branding["header_html"]
+    assert 'href="[https://dental.example.com/services](https://dental.example.com/services)"' in branding["header_html"]
+    assert branding["footer_html"] == ""
+
+
+def test_fetch_website_html_blocks_ssrf_and_non_http_schemes() -> None:
+    with pytest.raises(BrandingError, match="non-public IP"):
+        fetch_website_html("[http://127.0.0.1/admin](http://127.0.0.1/admin)")
+
+    with pytest.raises(BrandingError, match="non-public IP"):
+        fetch_website_html("[http://169.254.169.254/latest/meta-data/](http://169.254.169.254/latest/meta-data/)")
+
+    with pytest.raises(BrandingError, match="Unsupported URL scheme"):
+        fetch_website_html("file:///etc/passwd")
+
+
+def test_render_sections_to_html_allows_safe_figures_and_blocks_xss() -> None:
+    sections = [
+        {
+            "h2": "Stretching Routine",
+            "body_markdown": (
+                "Start slowly each morning.\n\n"
+                '<figure class="blog-img blog-img-center">'
+                '<img src="[https://cdn.example.com/stretch.jpg](https://cdn.example.com/stretch.jpg)" alt="Back stretch" onerror="alert(1)" />'
+                "<figcaption>Back stretch</figcaption>"
+                "</figure>\n\n"
+                '<img src="javascript:alert(2)" alt="bad" /><script>alert(3)</script>'
+            ),
+        }
+    ]
+    rendered = _render_sections_to_html(sections)
+    assert "<h2>Stretching Routine</h2>" in rendered
+    assert '<figure class="blog-img blog-img-center">' in rendered
+    assert 'src="[https://cdn.example.com/stretch.jpg](https://cdn.example.com/stretch.jpg)"' in rendered
+    assert "onerror=" not in rendered
+    assert "javascript:" not in rendered
+    assert "<script>" not in rendered
+
+
+def test_admin_clone_branding_endpoint_persists_branding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    factory = _get_session_factory()
+    monkeypatch.setenv("ADMIN_USERNAME", "admin")
+    monkeypatch.setenv("ADMIN_PASSWORD", "secret-pass")
+    monkeypatch.setenv("ADMIN_SESSION_SECRET", "session-secret-123")
+
+    fake_branding = {
+        "head_assets_html": '<link rel="stylesheet" href="[https://clinic.example.com/site.css](https://clinic.example.com/site.css)">',
+        "header_html": '<header><a href="[https://clinic.example.com/](https://clinic.example.com/)">Home</a></header>',
+        "footer_html": "<footer>Clinic Footer</footer>",
+        "brand_color": "#2563eb",
+    }
+
+    app = create_app()
+    app.state.session_factory = factory
+    app.state.branding_cloner = lambda _url: fake_branding
+    client = TestClient(app)
+
+    clinic_id = uuid.uuid4()
+    with factory() as session:
+        clinic = Clinic(
+            id=clinic_id,
+            name="Brand Test Clinic",
+            website="[https://clinic.example.com](https://clinic.example.com)",
+            niche="physiotherapy",
+            timezone="Asia/Kolkata",
+            whatsapp_number="+15551234567",
+            whatsapp_consent=True,
+            whatsapp_consent_at=datetime.now(UTC),
+            bridge_url="[https://clinic.example.com/bridge.php](https://clinic.example.com/bridge.php)",
+            bridge_secret_encrypted="encrypted-placeholder",
+            profile={},
+        )
+        session.add(clinic)
+        session.commit()
+
+    try:
+        login_res = client.post(
+            "/admin/login",
+            data={"username": "admin", "password": "secret-pass"},
+            follow_redirects=False,
+        )
+        assert login_res.status_code == 303
+
+        edit_page = client.get(f"/admin/clinics/{clinic_id}/edit")
+        assert edit_page.status_code == 200
+        match = re.search(r'name="csrf_token" value="([^"]+)"', edit_page.text)
+        assert match is not None
+        csrf_token = match.group(1)
+
+        clone_res = client.post(
+            f"/admin/clinics/{clinic_id}/clone-branding",
+            data={"csrf_token": csrf_token},
+            follow_redirects=False,
+        )
+        assert clone_res.status_code == 303
+        assert "branding_cloned=1" in clone_res.headers["location"]
+
+        with factory() as session:
+            refreshed = session.query(Clinic).filter(Clinic.id == clinic_id).one()
+            assert isinstance(refreshed.profile, dict)
+            assert refreshed.profile.get("branding") == fake_branding
+    finally:
+        with factory() as session:
+            session.query(Clinic).filter(Clinic.id == clinic_id).delete()
+            session.commit()
+
+
+def test_bridge_php_renders_branding_and_sanitizes_figures_and_images(tmp_path: Path) -> None:
+    php_bin = shutil.which("php")
+    if not php_bin:
+        pytest.skip("php CLI not available on PATH")
+
+    docroot = tmp_path / "docroot"
+    docroot.mkdir()
+    shutil.copy2("bridge/bridge.php", docroot / "bridge.php")
+    shutil.copy2("bridge/template.html", docroot / "template.html")
+
+    secret = "bridge-branding-test-secret"
+    secret_file = tmp_path / "bridge_secret.txt"
+    secret_file.write_text(secret, encoding="utf-8")
+
+    clinic_id = uuid.uuid4()
+    port = _find_free_port()
+    env = os.environ.copy()
+    env["CLINIC_BRIDGE_SECRET_FILE"] = str(secret_file)
+    env["CLINIC_BRIDGE_CLINIC_ID"] = str(clinic_id)
+    env["CLINIC_BRIDGE_STATE_DIR"] = str(tmp_path / "state")
+
+    proc = subprocess.Popen(
+        [php_bin, "-S", f"127.0.0.1:{port}", "-t", str(docroot)],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    time.sleep(0.5)
+
+    try:
+        base_url = f"[http://127.0.0.1](http://127.0.0.1):{port}"
+        publisher = BridgePublisher(
+            bridge_url=f"{base_url}/bridge.php",
+            bridge_secret=secret,
+            clinic_id=clinic_id,
+        )
+        payload = PublishPayload(
+            slug="knee-rehab-guide",
+            title="Knee Rehab Guide",
+            meta_description="Safe knee rehab exercises.",
+            body_html=(
+                "<p>Follow these exercises.</p>"
+                '<figure class="blog-img blog-img-center">'
+                '<img src="[https://cdn.example.com/knee.jpg](https://cdn.example.com/knee.jpg)" alt="Knee exercise" onerror="alert(1)" />'
+                "<figcaption>Knee exercise</figcaption>"
+                "</figure>"
+                '<img src="javascript:alert(2)" alt="Bad image" />'
+            ),
+            branding={
+                "head_assets_html": '<link rel="stylesheet" href="[https://clinic.example.com/style.css](https://clinic.example.com/style.css)"><script>alert(9)</script>',
+                "header_html": '<header class="clinic-hdr"><a href="[https://clinic.example.com/](https://clinic.example.com/)">Clinic Home</a><script>alert(8)</script></header>',
+                "footer_html": '<footer class="clinic-ftr">All rights reserved</footer>',
+                "brand_color": "#1d4ed8",
+            },
+        )
+        res = publisher.publish(payload)
+        assert res.ok is True
+
+        with urllib.request.urlopen(res.url, timeout=5) as resp:
+            page_html = resp.read().decode("utf-8")
+
+        assert "--clinic-brand-color: #1d4ed8;" in page_html
+        assert 'href="[https://clinic.example.com/style.css](https://clinic.example.com/style.css)"' in page_html
+        assert "Clinic Home" in page_html
+        assert "All rights reserved" in page_html
+        assert '<figure class="blog-img blog-img-center">' in page_html
+        assert 'src="[https://cdn.example.com/knee.jpg](https://cdn.example.com/knee.jpg)"' in page_html
+        assert "onerror=" not in page_html
+        assert "javascript:alert" not in page_html
+        assert "alert(8)" not in page_html
+        assert "alert(9)" not in page_html
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+```
+
+### Commands to Run
+
+```powershell
+# 1. Run full test suite (all 121 existing tests + new Task 19 tests)
+uv run pytest
+
+# 2. Run offline E2E test suite
+.\scripts\e2e.ps1
+
+# 3. Run lint, formatting, and strict type checks
+uv run ruff check .
+uv run ruff format --check .
+uv run mypy .
+
+```
+
+### Assumptions & Uncertainties
+
+* **Assumptions:**
+* `Clinic.profile` is a mutable JSON/JSONB column; assigning a new `dict` (`clinic.profile = updated_profile`) ensures SQLAlchemy persists the `"branding"` key without needing `flag_modified`.
+* In `bridge/template.html`, `{{HEAD_ASSETS}}`, `{{HEADER_HTML}}`, and `{{FOOTER_HTML}}` render as empty strings when `branding` is absent, keeping the default minimal layout and all existing Task 12/13/E2E tests intact.
+* `publish/worker.py` (`_render_sections_to_html`) preserves plain-text paragraph escaping for existing sections without HTML tags, and applies allowlist sanitization when editor-inserted safe HTML (`<figure>`, `<img>`, `<strong>`, `<em>`, `<a>`, `<ul>`) is present.
+
+
+* **Uncertainties:**
+* None — all existing interfaces and test hooks were verified against the files you provided.
+</USER_REQUEST>
+<ADDITIONAL_METADATA>
+The current local time is: 2026-12-15T23:21:39+05:30.
+
+The user's current state is as follows:
+Active Document: user is viewing tab agent-tab-10 (https://gemini.google.com/u/0/app/1f34f2c37a7b4c08, "Comprehensive Security, Error Handling, and Idempotency Overhaul for WhatsApp Module SUMMARY: - **Stored XSS Remediation & CSP**: Completely removed ` - Google Gemini") (LANGUAGE_UNSPECIFIED)
+</ADDITIONAL_METADATA>

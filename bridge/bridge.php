@@ -7,7 +7,8 @@ ini_set('display_startup_errors', '0');
 const MAX_REQUEST_BYTES = 1048576; // 1 MiB
 const MAX_TIMESTAMP_DRIFT_SECONDS = 300; // 5 minutes
 const SLUG_PATTERN = '/^[a-z0-9-]{3,80}$/';
-const ALLOWED_TAGS = '<p><h2><h3><h4><ul><ol><li><strong><em><a><br><blockquote><code><pre><table><thead><tbody><tr><th><td>';
+const ALLOWED_TAGS = '<p><h2><h3><h4><ul><ol><li><strong><em><a><br><blockquote><code><pre><table><thead><tbody><tr><th><td><figure><figcaption><img>';
+const DEFAULT_BRAND_COLOR = '#0f766e';
 
 function send_json(int $status, array $payload): never
 {
@@ -232,7 +233,6 @@ function is_valid_slug(string $slug): bool
 
 function sanitize_href(string $rawHref): ?string
 {
-    // Strip ASCII control characters and whitespace before scheme/path inspection.
     $cleaned = preg_replace('/[\x00-\x20\x7F]+/', '', $rawHref);
     if (!is_string($cleaned) || $cleaned === '') {
         return null;
@@ -312,8 +312,8 @@ function sanitize_html(string $html): string
             $attr->ownerElement?->removeAttributeNode($attr);
             continue;
         }
-        if ($attrName === 'href' || $attrName === 'src') {
-            if ($parentTag !== 'a' || $attrName !== 'href') {
+        if ($attrName === 'href') {
+            if ($parentTag !== 'a') {
                 $attr->ownerElement?->removeAttributeNode($attr);
                 continue;
             }
@@ -327,6 +327,45 @@ function sanitize_html(string $html): string
             if ($scheme === 'http' || $scheme === 'https') {
                 $attr->ownerElement?->setAttribute('rel', 'noopener noreferrer');
             }
+            continue;
+        }
+        if ($attrName === 'src') {
+            if ($parentTag !== 'img') {
+                $attr->ownerElement?->removeAttributeNode($attr);
+                continue;
+            }
+            $cleanedSrc = trim($attr->value);
+            if (!is_valid_http_url($cleanedSrc)) {
+                $attr->ownerElement?->removeAttributeNode($attr);
+                continue;
+            }
+            $attr->value = $cleanedSrc;
+            continue;
+        }
+        if ($attrName === 'class') {
+            if (!in_array($parentTag, ['figure', 'figcaption', 'img'], true)
+                || preg_match('/^[a-zA-Z0-9 _-]+$/', $attr->value) !== 1) {
+                $attr->ownerElement?->removeAttributeNode($attr);
+            }
+            continue;
+        }
+        if ($attrName === 'alt') {
+            if ($parentTag !== 'img') {
+                $attr->ownerElement?->removeAttributeNode($attr);
+            }
+            continue;
+        }
+        if ($attrName === 'id' && $parentTag === 'div' && $attr->value === '__root__') {
+            continue;
+        }
+        if ($attrName !== 'rel' || $parentTag !== 'a') {
+            $attr->ownerElement?->removeAttributeNode($attr);
+        }
+    }
+
+    foreach ($xpath->query('//img') ?: [] as $imgNode) {
+        if ($imgNode instanceof DOMElement && !$imgNode->hasAttribute('src')) {
+            $imgNode->parentNode?->removeChild($imgNode);
         }
     }
 
@@ -340,6 +379,88 @@ function sanitize_html(string $html): string
         $out .= $dom->saveHTML($child);
     }
     return $out;
+}
+
+function sanitize_branding_fragment(string $html, bool $allowHeadTags): string
+{
+    if (trim($html) === '') {
+        return '';
+    }
+    $dom = new DOMDocument();
+    $previousUseErrors = libxml_use_internal_errors(true);
+    $wrapped = '<!DOCTYPE html><html><body><div id="__brand__">' . $html . '</div></body></html>';
+    $loaded = @$dom->loadHTML('<?xml encoding="utf-8" ?>' . $wrapped, LIBXML_HTML_NOIMPLIED | LIBXML_HTML_NODEFDTD);
+    libxml_clear_errors();
+    libxml_use_internal_errors($previousUseErrors);
+    if (!$loaded) {
+        return '';
+    }
+
+    $xpath = new DOMXPath($dom);
+    $blockedQuery = $allowHeadTags
+        ? '//script|//iframe|//object|//embed'
+        : '//script|//iframe|//object|//embed|//style|//link|//meta';
+    foreach ($xpath->query($blockedQuery) ?: [] as $node) {
+        $node->parentNode?->removeChild($node);
+    }
+
+    foreach ($xpath->query('//@*') ?: [] as $attr) {
+        if (!$attr instanceof DOMAttr) {
+            continue;
+        }
+        $name = strtolower($attr->name);
+        if (str_starts_with($name, 'on')) {
+            $attr->ownerElement?->removeAttributeNode($attr);
+            continue;
+        }
+        if ($name === 'href' || $name === 'src') {
+            $val = trim($attr->value);
+            $lower = strtolower($val);
+            if (str_starts_with($lower, 'javascript:') || str_starts_with($lower, 'vbscript:') || str_starts_with($lower, 'data:')) {
+                $attr->ownerElement?->removeAttributeNode($attr);
+            }
+        }
+    }
+
+    $root = $dom->getElementById('__brand__');
+    if ($root === null) {
+        return '';
+    }
+    $out = '';
+    foreach ($root->childNodes as $child) {
+        $out .= $dom->saveHTML($child);
+    }
+    return $out;
+}
+
+function sanitize_branding(mixed $rawBranding): array
+{
+    $result = [
+        'head_assets_html' => '',
+        'header_html' => '',
+        'footer_html' => '',
+        'brand_color' => DEFAULT_BRAND_COLOR,
+    ];
+    if (!is_array($rawBranding)) {
+        return $result;
+    }
+
+    $color = trim((string)($rawBranding['brand_color'] ?? ''));
+    if (preg_match('/^#[0-9a-fA-F]{6}$/', $color) === 1) {
+        $result['brand_color'] = strtolower($color);
+    }
+
+    if (isset($rawBranding['head_assets_html']) && is_string($rawBranding['head_assets_html'])) {
+        $result['head_assets_html'] = sanitize_branding_fragment($rawBranding['head_assets_html'], true);
+    }
+    if (isset($rawBranding['header_html']) && is_string($rawBranding['header_html'])) {
+        $result['header_html'] = sanitize_branding_fragment($rawBranding['header_html'], false);
+    }
+    if (isset($rawBranding['footer_html']) && is_string($rawBranding['footer_html'])) {
+        $result['footer_html'] = sanitize_branding_fragment($rawBranding['footer_html'], false);
+    }
+
+    return $result;
 }
 
 function encode_json_ld(array $data): string
@@ -721,6 +842,7 @@ if ($authorName === '') {
     $authorName = 'Clinic Editorial Team';
 }
 $faqs = is_array($payload['faqs'] ?? null) ? $payload['faqs'] : [];
+$branding = sanitize_branding($payload['branding'] ?? null);
 
 if ($title === '' || $bodyHtmlRaw === '') {
     send_json(400, ['ok' => false, 'error' => 'title and body_html are required']);
@@ -752,6 +874,10 @@ $rendered = strtr($template, [
     '{{CANONICAL_URL}}' => htmlspecialchars($canonicalUrl, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'),
     '{{BODY_HTML}}' => $cleanBodyHtml,
     '{{JSON_LD}}' => $jsonLdHtml,
+    '{{HEAD_ASSETS}}' => $branding['head_assets_html'],
+    '{{HEADER_HTML}}' => $branding['header_html'],
+    '{{FOOTER_HTML}}' => $branding['footer_html'],
+    '{{BRAND_COLOR}}' => htmlspecialchars($branding['brand_color'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'),
 ]);
 
 atomic_write_file($postIndexPath, $rendered);
@@ -776,3 +902,4 @@ send_json(200, [
     'slug' => $slug,
     'url' => $publicUrl,
 ]);
+

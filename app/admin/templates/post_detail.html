@@ -65,7 +65,14 @@
       <label for="section_h2_{{ loop.index0 }}">Section {{ loop.index }} Heading</label>
       <input id="section_h2_{{ loop.index0 }}" name="section_h2_{{ loop.index0 }}" type="text" value="{{ section.get('h2') or section.get('heading') or '' }}">
       <label for="section_body_{{ loop.index0 }}">Section {{ loop.index }} Body</label>
-      <textarea id="section_body_{{ loop.index0 }}" name="section_body_{{ loop.index0 }}" rows="5">{{ section.get('body_markdown') or section.get('body') or '' }}</textarea>
+      <div class="editor-toolbar" data-target="section_body_{{ loop.index0 }}" style="display:flex;gap:6px;flex-wrap:wrap;margin:6px 0;">
+        <button type="button" class="btn" data-action="bold"><strong>B</strong></button>
+        <button type="button" class="btn" data-action="italic"><em>I</em></button>
+        <button type="button" class="btn" data-action="link">Link</button>
+        <button type="button" class="btn" data-action="list">Bullet List</button>
+        <button type="button" class="btn" data-action="image">Insert Image</button>
+      </div>
+      <textarea id="section_body_{{ loop.index0 }}" name="section_body_{{ loop.index0 }}" rows="6">{{ section.get('body_markdown') or section.get('body') or '' }}</textarea>
     {% endfor %}
 
     <div style="margin-top:1rem;">
@@ -89,4 +96,64 @@
   <p>No versions recorded yet.</p>
   {% endif %}
 </div>
+
+{% if is_editable %}
+<script>
+(function () {
+  function escapeAttr(str) {
+    return str.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  }
+
+  function wrapSelection(textarea, prefix, suffix, placeholder) {
+    var start = textarea.selectionStart;
+    var end = textarea.selectionEnd;
+    var selected = textarea.value.substring(start, end) || placeholder;
+    var replacement = prefix + selected + suffix;
+    textarea.value = textarea.value.substring(0, start) + replacement + textarea.value.substring(end);
+    textarea.focus();
+    textarea.selectionStart = start + prefix.length;
+    textarea.selectionEnd = start + prefix.length + selected.length;
+  }
+
+  document.querySelectorAll(".editor-toolbar").forEach(function (toolbar) {
+    var targetId = toolbar.getAttribute("data-target");
+    var textarea = document.getElementById(targetId);
+    if (!textarea) return;
+
+    toolbar.addEventListener("click", function (event) {
+      var btn = event.target.closest("button[data-action]");
+      if (!btn) return;
+      var action = btn.getAttribute("data-action");
+
+      if (action === "bold") {
+        wrapSelection(textarea, "<strong>", "</strong>", "bold text");
+      } else if (action === "italic") {
+        wrapSelection(textarea, "<em>", "</em>", "italic text");
+      } else if (action === "link") {
+        var href = window.prompt("Enter link URL (https://...):");
+        if (!href || !/^https?:\/\//i.test(href.trim())) return;
+        wrapSelection(textarea, '<a href="' + escapeAttr(href.trim()) + '">', "</a>", "link text");
+      } else if (action === "list") {
+        wrapSelection(textarea, "<ul>\n  <li>", "</li>\n</ul>", "List item");
+      } else if (action === "image") {
+        var imgUrl = window.prompt("Enter image URL (https://...):");
+        if (!imgUrl || !/^https:\/\//i.test(imgUrl.trim())) {
+          if (imgUrl) window.alert("Image URL must start with https://");
+          return;
+        }
+        var alt = window.prompt("Enter image alt text:") || "";
+        var alignRaw = (window.prompt("Alignment (full, center, left, right):", "center") || "center").trim().toLowerCase();
+        var align = ["full", "center", "left", "right"].indexOf(alignRaw) >= 0 ? alignRaw : "center";
+        var safeUrl = escapeAttr(imgUrl.trim());
+        var safeAlt = escapeAttr(alt.trim());
+        var captionHtml = safeAlt ? "<figcaption>" + safeAlt + "</figcaption>" : "";
+        var snippet = '\n\n<figure class="blog-img blog-img-' + align + '"><img src="' + safeUrl + '" alt="' + safeAlt + '" />' + captionHtml + "</figure>\n\n";
+        wrapSelection(textarea, snippet, "", "");
+      }
+    });
+  });
+})();
+</script>
+{% endif %}
 {% endblock %}
+

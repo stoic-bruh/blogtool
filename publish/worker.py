@@ -61,6 +61,31 @@ _ALLOWED_VERIFY_SCHEMES: frozenset[str] = frozenset({"http", "https"})
 _REDIRECT_STATUS_CODES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
 _SLUG_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 _CONTROL_CHARS_PATTERN = re.compile(r"[\x00-\x1f\x7f]+")
+_SAFE_CLASS_PATTERN = re.compile(r"^[a-zA-Z0-9 _-]+$")
+_BLOCK_HTML_TAG_PATTERN = re.compile(r"^\s*<(?:figure|ul|ol|blockquote|p|table)\b", re.IGNORECASE)
+_ANY_SAFE_HTML_TAG_PATTERN = re.compile(
+    r"</?(?:figure|figcaption|img|strong|em|a|ul|ol|li|p|br|blockquote)\b",
+    re.IGNORECASE,
+)
+_SAFE_SECTION_TAGS: frozenset[str] = frozenset(
+    {
+        "p",
+        "h3",
+        "h4",
+        "ul",
+        "ol",
+        "li",
+        "strong",
+        "em",
+        "a",
+        "br",
+        "blockquote",
+        "figure",
+        "figcaption",
+        "img",
+    }
+)
+_VOID_SECTION_TAGS: frozenset[str] = frozenset({"br", "img"})
 
 _ELIGIBLE_PUBLISH_STATUSES: frozenset[PostStatus] = frozenset(
     {PostStatus.SCHEDULED, PostStatus.PREVIEW_SENT}
@@ -136,6 +161,85 @@ class _HeadMetadataParser(HTMLParser):
     @property
     def title(self) -> str:
         return _normalize_whitespace("".join(self._title_parts))
+
+
+class _SafeSectionHTMLSanitizer(HTMLParser):
+    """Sanitize editor-supplied HTML fragments while allowing safe figures/images."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._parts: list[str] = []
+        self._skip_depth = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        lower = tag.lower()
+        if lower in {"script", "style", "iframe", "object", "embed"}:
+            self._skip_depth += 1
+            return
+        if self._skip_depth > 0 or lower not in _SAFE_SECTION_TAGS:
+            return
+
+        safe_attrs: list[str] = []
+        if lower == "a":
+            for k, v in attrs:
+                if k.lower() == "href" and v:
+                    cleaned = v.strip()
+                    parsed = urllib.parse.urlsplit(cleaned)
+                    if parsed.scheme.lower() in {"http", "https", "mailto"} or (
+                        cleaned.startswith("/") and not cleaned.startswith("//")
+                    ):
+                        safe_attrs.append(f'href="{html.escape(cleaned, quote=True)}"')
+                        if parsed.scheme.lower() in {"http", "https"}:
+                            safe_attrs.append('rel="noopener noreferrer"')
+        elif lower == "img":
+            has_valid_src = False
+            for k, v in attrs:
+                name = k.lower()
+                val = (v or "").strip()
+                if name == "src" and val:
+                    parsed = urllib.parse.urlsplit(val)
+                    if parsed.scheme.lower() in {"http", "https"} and parsed.netloc:
+                        safe_attrs.append(f'src="{html.escape(val, quote=True)}"')
+                        has_valid_src = True
+                elif name == "alt":
+                    safe_attrs.append(f'alt="{html.escape(val, quote=True)}"')
+                elif name == "class" and _SAFE_CLASS_PATTERN.fullmatch(val):
+                    safe_attrs.append(f'class="{html.escape(val, quote=True)}"')
+            if not has_valid_src:
+                return
+        elif lower in {"figure", "figcaption"}:
+            for k, v in attrs:
+                val = (v or "").strip()
+                if k.lower() == "class" and _SAFE_CLASS_PATTERN.fullmatch(val):
+                    safe_attrs.append(f'class="{html.escape(val, quote=True)}"')
+
+        attr_str = (" " + " ".join(safe_attrs)) if safe_attrs else ""
+        self._parts.append(f"<{lower}{attr_str}>")
+
+    def handle_endtag(self, tag: str) -> None:
+        lower = tag.lower()
+        if lower in {"script", "style", "iframe", "object", "embed"}:
+            if self._skip_depth > 0:
+                self._skip_depth -= 1
+            return
+        if self._skip_depth > 0 or lower not in _SAFE_SECTION_TAGS or lower in _VOID_SECTION_TAGS:
+            return
+        self._parts.append(f"</{lower}>")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth == 0:
+            self._parts.append(html.escape(data))
+
+    @property
+    def output(self) -> str:
+        return "".join(self._parts)
+
+
+def _sanitize_section_html(raw_html: str) -> str:
+    sanitizer = _SafeSectionHTMLSanitizer()
+    sanitizer.feed(raw_html)
+    sanitizer.close()
+    return sanitizer.output
 
 
 def _normalize_whitespace(text: str) -> str:
@@ -300,13 +404,24 @@ def verify_live_page(
 def _render_sections_to_html(sections: list[dict[str, Any]]) -> str:
     parts: list[str] = []
     for section in sections:
-        heading = str(section.get("heading") or "").strip()
-        body = str(section.get("body") or section.get("content") or "").strip()
+        heading = str(section.get("heading") or section.get("h2") or "").strip()
+        body = str(
+            section.get("body") or section.get("body_markdown") or section.get("content") or ""
+        ).strip()
         if heading:
             parts.append(f"<h2>{html.escape(heading)}</h2>")
         if body:
             for paragraph in [p.strip() for p in body.split("\n\n") if p.strip()]:
-                parts.append(f"<p>{html.escape(paragraph)}</p>")
+                if _ANY_SAFE_HTML_TAG_PATTERN.search(paragraph):
+                    sanitized = _sanitize_section_html(paragraph)
+                    if not sanitized:
+                        continue
+                    if _BLOCK_HTML_TAG_PATTERN.match(sanitized):
+                        parts.append(sanitized)
+                    else:
+                        parts.append(f"<p>{sanitized}</p>")
+                else:
+                    parts.append(f"<p>{html.escape(paragraph)}</p>")
     return "\n".join(parts)
 
 
@@ -336,6 +451,13 @@ def _build_publish_payload(
     ]
     base_website = (clinic.website or "").rstrip("/")
     canonical_url = f"{base_website}/blog/{validated_slug}" if base_website else None
+
+    branding: dict[str, str] | None = None
+    if isinstance(clinic.profile, dict):
+        raw_branding = clinic.profile.get("branding")
+        if isinstance(raw_branding, dict):
+            branding = {str(k): str(v) for k, v in raw_branding.items() if isinstance(v, str)}
+
     return PublishPayload(
         slug=validated_slug,
         title=post.title,
@@ -345,6 +467,7 @@ def _build_publish_payload(
         faqs=faqs,
         published_at=published_at.isoformat(),
         author_name=clinic.name,
+        branding=branding,
     )
 
 

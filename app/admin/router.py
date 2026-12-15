@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import urllib.parse
 from collections.abc import Generator
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -29,6 +30,7 @@ from app.admin.queries import (
     list_plan_items_for_clinic,
     reschedule_job_now,
 )
+from app.branding import BrandingError, clone_website_branding
 from app.clinic_profile import ClinicProfileCreate, ClinicProfileUpdate
 from app.db.models import Post, PostStatus
 from app.db.repositories import (
@@ -243,6 +245,9 @@ def clinic_new_form(request: Request) -> Response:
             "mode": "create",
             "clinic_id": None,
             "form": {},
+            "branding": None,
+            "branding_cloned": False,
+            "branding_error": None,
             "error": None,
         },
     )
@@ -277,6 +282,9 @@ async def clinic_create(
                 "mode": "create",
                 "clinic_id": None,
                 "form": form_data,
+                "branding": None,
+                "branding_cloned": False,
+                "branding_error": None,
                 "error": str(exc),
             },
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -314,7 +322,10 @@ def clinic_edit_form(
         "country": profile_dict.get("country", ""),
         "address": profile_dict.get("address", ""),
         "phone": profile_dict.get("phone", ""),
-        "website_url": profile_dict.get("website_url") or "",
+        "website_url": profile_dict.get("website_url")
+        or profile_dict.get("website")
+        or getattr(clinic, "website", "")
+        or "",
         "whatsapp_number": profile_dict.get("whatsapp_number", ""),
         "whatsapp_consent": bool(profile_dict.get("whatsapp_consent", False)),
         "timezone": profile_dict.get("timezone") or schedule.get("timezone") or "Asia/Kolkata",
@@ -330,6 +341,11 @@ def clinic_edit_form(
     for idx in range(1, 6):
         form_defaults[f"question_{idx}"] = questions[idx - 1] if len(questions) >= idx else ""
 
+    raw_profile = clinic.profile if isinstance(clinic.profile, dict) else {}
+    branding = (
+        raw_profile.get("branding") if isinstance(raw_profile.get("branding"), dict) else None
+    )
+
     return templates.TemplateResponse(
         request=request,
         name="clinic_form.html",
@@ -339,6 +355,9 @@ def clinic_edit_form(
             "mode": "edit",
             "clinic_id": clinic_id,
             "form": form_defaults,
+            "branding": branding,
+            "branding_cloned": request.query_params.get("branding_cloned") == "1",
+            "branding_error": request.query_params.get("branding_error"),
             "error": None,
         },
     )
@@ -359,7 +378,8 @@ async def clinic_update(
     verify_csrf_token(request, form_data.get("csrf_token", ""))
 
     repo = ClinicRepository(session)
-    if repo.get_by_id(clinic_id) is None:
+    clinic = repo.get_by_id(clinic_id)
+    if clinic is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Clinic not found")
 
     try:
@@ -369,6 +389,10 @@ async def clinic_update(
         session.commit()
     except (ValidationError, ValueError) as exc:
         session.rollback()
+        raw_profile = clinic.profile if isinstance(clinic.profile, dict) else {}
+        branding = (
+            raw_profile.get("branding") if isinstance(raw_profile.get("branding"), dict) else None
+        )
         return templates.TemplateResponse(
             request=request,
             name="clinic_form.html",
@@ -378,12 +402,59 @@ async def clinic_update(
                 "mode": "edit",
                 "clinic_id": clinic_id,
                 "form": form_data,
+                "branding": branding,
+                "branding_cloned": False,
+                "branding_error": None,
                 "error": str(exc),
             },
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
         )
 
     return RedirectResponse(url="/admin/clinics", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@router.post("/clinics/{clinic_id}/clone-branding")
+def clinic_clone_branding(
+    clinic_id: UUID,
+    request: Request,
+    session: SessionDep,
+    csrf_token: str = Form(...),
+) -> RedirectResponse:
+    if _require_admin(request) is None:
+        return _redirect_login()
+    verify_csrf_token(request, csrf_token)
+
+    clinic = ClinicRepository(session).get_by_id(clinic_id)
+    if clinic is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Clinic not found")
+
+    website = (clinic.website or "").strip()
+    if not website:
+        err = urllib.parse.quote("Clinic website URL is not configured.")
+        return RedirectResponse(
+            url=f"/admin/clinics/{clinic_id}/edit?branding_error={err}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+
+    cloner = getattr(request.app.state, "branding_cloner", None) or clone_website_branding
+    try:
+        branding = cloner(website)
+    except BrandingError as exc:
+        err = urllib.parse.quote(str(exc))
+        return RedirectResponse(
+            url=f"/admin/clinics/{clinic_id}/edit?branding_error={err}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+
+    updated_profile = dict(clinic.profile or {})
+    updated_profile["branding"] = branding
+    clinic.profile = updated_profile
+    session.commit()
+
+    return RedirectResponse(
+        url=f"/admin/clinics/{clinic_id}/edit?branding_cloned=1",
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
 
 
 @router.post("/clinics/{clinic_id}/pause")

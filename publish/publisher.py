@@ -57,6 +57,7 @@ class PublishPayload:
     faqs: list[FaqEntry] = field(default_factory=list)
     published_at: str | None = None
     author_name: str | None = None
+    branding: dict[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -234,6 +235,8 @@ class BridgePublisher:
             serialized["published_at"] = payload.published_at
         if payload.author_name is not None:
             serialized["author_name"] = payload.author_name
+        if payload.branding is not None:
+            serialized["branding"] = payload.branding
         return serialized
 
     def _send_action(self, action: str, body_fields: dict[str, object]) -> dict[str, object]:
