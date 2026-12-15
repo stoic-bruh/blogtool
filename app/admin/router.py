@@ -382,10 +382,17 @@ async def clinic_update(
     if clinic is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Clinic not found")
 
+    existing_profile = clinic.profile if isinstance(clinic.profile, dict) else {}
+    existing_branding = existing_profile.get("branding")
+
     try:
         payload = _build_profile_payload(form_data, is_update=True)
         profile_update = ClinicProfileUpdate.model_validate(payload)
         repo.update_profile(clinic_id, profile_update)
+        if existing_branding is not None:
+            merged_profile = dict(clinic.profile or {})
+            merged_profile["branding"] = existing_branding
+            clinic.profile = merged_profile
         session.commit()
     except (ValidationError, ValueError) as exc:
         session.rollback()
