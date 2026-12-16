@@ -1,0 +1,2112 @@
+<USER_REQUEST>
+app/branding.py
+
+```python
+from __future__ import annotations
+
+import html
+import ipaddress
+import re
+import socket
+import urllib.error
+import urllib.parse
+import urllib.request
+from html.parser import HTMLParser
+from typing import Any
+
+DEFAULT_BRAND_COLOR = "#0f766e"
+MAX_BRANDING_FETCH_BYTES = 2_097_152  # 2 MiB
+MAX_BRANDING_REDIRECTS = 5
+
+_ALLOWED_SCHEMES: frozenset[str] = frozenset({"http", "https"})
+_REDIRECT_STATUS_CODES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
+_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+_CSS_BRAND_VAR_RE = re.compile(
+    r"--(?:brand|primary|accent|theme)[a-z0-9_-]*\s*:\s*(#[0-9a-fA-F]{6})\b",
+    re.IGNORECASE,
+)
+_INVALID_BODY_CLASS_RE = re.compile(r"[^a-zA-Z0-9 _:/-]+")
+_TAILWIND_CONFIG_PREFIX_RE = re.compile(r"^tailwind\.config\s*=\s*\{")
+_TAILWIND_CONFIG_FORBIDDEN_RE = re.compile(
+    r"(<|>|</|\beval\s*\(|\bFunction\s*\(|\bimport\s*\(|;\s*function\b|\bdocument\.|\bwindow\.|\bfetch\s*\()",
+    re.IGNORECASE,
+)
+_STRIPPED_BLOCK_TAGS: frozenset[str] = frozenset({"script", "iframe", "object", "embed"})
+_VOID_TAGS: frozenset[str] = frozenset(
+    {
+        "area",
+        "base",
+        "br",
+        "col",
+        "embed",
+        "hr",
+        "img",
+        "input",
+        "link",
+        "meta",
+        "source",
+        "track",
+        "wbr",
+    }
+)
+
+
+class BrandingError(RuntimeError):
+    """Raised when fetching or extracting website branding fails."""
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        return None
+
+
+def _is_disallowed_ip(ip_str: str) -> bool:
+    ip = ipaddress.ip_address(ip_str)
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return (
+        ip.is_loopback
+        or ip.is_link_local
+        or ip.is_private
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
+def _validate_fetch_url(url: str, *, allow_private_hosts: bool) -> None:
+    parsed = urllib.parse.urlsplit(url.strip())
+    scheme = parsed.scheme.lower()
+    if scheme not in _ALLOWED_SCHEMES:
+        raise BrandingError(f"Unsupported URL scheme {scheme!r} for branding fetch: {url}")
+    hostname = parsed.hostname
+    if not hostname:
+        raise BrandingError(f"Website URL missing hostname: {url}")
+
+    if allow_private_hosts:
+        return
+
+    port = parsed.port or (443 if scheme == "https" else 80)
+    try:
+        addr_infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise BrandingError(f"Failed to resolve host {hostname!r} for {url}: {exc}") from exc
+
+    if not addr_infos:
+        raise BrandingError(f"No DNS records found for host {hostname!r}")
+
+    for _family, _socktype, _proto, _canonname, sockaddr in addr_infos:
+        ip_str = str(sockaddr[0])
+        if _is_disallowed_ip(ip_str):
+            raise BrandingError(f"Refusing to fetch disallowed non-public IP {ip_str} for {url}")
+
+
+def fetch_website_html(
+    url: str,
+    *,
+    timeout_seconds: float = 15.0,
+    allow_private_hosts: bool = False,
+) -> tuple[str, str]:
+    """Fetch website HTML safely (SSRF-protected, size-bounded, validated redirects)."""
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    current_url = url.strip()
+
+    for hop in range(MAX_BRANDING_REDIRECTS + 1):
+        _validate_fetch_url(current_url, allow_private_hosts=allow_private_hosts)
+        request = urllib.request.Request(
+            current_url,
+            method="GET",
+            headers={"User-Agent": "ClinicBlogBrandingCloner/1.0"},
+        )
+        try:
+            with opener.open(request, timeout=timeout_seconds) as response:
+                final_url = str(response.geturl())
+                charset = response.headers.get_content_charset() or "utf-8"
+                raw_bytes = response.read(MAX_BRANDING_FETCH_BYTES + 1)
+                if len(raw_bytes) > MAX_BRANDING_FETCH_BYTES:
+                    raise BrandingError(
+                        f"Website HTML exceeded {MAX_BRANDING_FETCH_BYTES} bytes for {final_url}"
+                    )
+                return raw_bytes.decode(charset, errors="replace"), final_url
+        except urllib.error.HTTPError as exc:
+            if exc.code in _REDIRECT_STATUS_CODES:
+                location = exc.headers.get("Location") if exc.headers else None
+                if not location:
+                    raise BrandingError(
+                        f"Redirect HTTP {exc.code} missing Location header for {current_url}"
+                    ) from exc
+                if hop >= MAX_BRANDING_REDIRECTS:
+                    raise BrandingError(
+                        f"Exceeded maximum redirects ({MAX_BRANDING_REDIRECTS}) for {url}"
+                    ) from exc
+                current_url = urllib.parse.urljoin(current_url, location.strip())
+                continue
+            raise BrandingError(f"Website returned HTTP {exc.code} for {current_url}") from exc
+        except urllib.error.URLError as exc:
+            raise BrandingError(f"Failed to fetch website {current_url}: {exc.reason}") from exc
+
+    raise BrandingError(f"Failed to fetch website {url}")
+
+
+def _sanitize_body_class(raw_class: str) -> str:
+    cleaned = _INVALID_BODY_CLASS_RE.sub("", raw_class)
+    return " ".join(cleaned.split())
+
+
+def _is_allowed_tailwind_cdn_url(raw_src: str) -> str | None:
+    cleaned = raw_src.strip()
+    if not cleaned:
+        return None
+    parsed = urllib.parse.urlsplit(cleaned)
+    if parsed.scheme.lower() != "https":
+        return None
+    if (parsed.hostname or "").lower() != "cdn.tailwindcss.com":
+        return None
+    return cleaned
+
+
+def _has_balanced_braces(text: str) -> bool:
+    depth = 0
+    in_string: str | None = None
+    escaped = False
+    started = False
+    end_idx = -1
+
+    for idx, ch in enumerate(text):
+        if in_string is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_string:
+                in_string = None
+            continue
+
+        if ch in {"'", '"'}:
+            in_string = ch
+        elif ch == "{":
+            started = True
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth < 0:
+                return False
+            if depth == 0 and started:
+                end_idx = idx
+                break
+
+    if not started or depth != 0 or in_string is not None or end_idx == -1:
+        return False
+
+    trailing = text[end_idx + 1 :].strip()
+    return trailing in {"", ";"}
+
+
+def _is_safe_tailwind_config(raw_body: str) -> bool:
+    trimmed = raw_body.strip()
+    if not trimmed:
+        return False
+    if not _TAILWIND_CONFIG_PREFIX_RE.match(trimmed):
+        return False
+    if _TAILWIND_CONFIG_FORBIDDEN_RE.search(trimmed):
+        return False
+    brace_start = trimmed.find("{")
+    if brace_start == -1:
+        return False
+    return _has_balanced_braces(trimmed[brace_start:])
+
+
+def _rewrite_url_attr(value: str, base_url: str) -> str | None:
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    lower = cleaned.lower()
+    if lower.startswith(("javascript:", "vbscript:", "data:")):
+        return None
+    if lower.startswith(("#", "mailto:", "tel:")):
+        return cleaned
+    return urllib.parse.urljoin(base_url, cleaned)
+
+
+def _format_attrs(attrs: list[tuple[str, str | None]], base_url: str) -> str:
+    rendered: list[str] = []
+    for raw_name, raw_val in attrs:
+        name = raw_name.lower()
+        if name.startswith("on"):
+            continue
+        if raw_val is None:
+            rendered.append(name)
+            continue
+        val = raw_val
+        if name in {"href", "src"}:
+            rewritten = _rewrite_url_attr(val, base_url)
+            if rewritten is None:
+                continue
+            val = rewritten
+        escaped = html.escape(val, quote=True)
+        rendered.append(f'{name}="{escaped}"')
+    return (" " + " ".join(rendered)) if rendered else ""
+
+
+class _BrandingHTMLParser(HTMLParser):
+    def __init__(self, base_url: str) -> None:
+        super().__init__(convert_charrefs=False)
+        self._base_url = base_url
+
+        self.head_assets: list[str] = []
+        self.theme_color: str | None = None
+        self.body_class: str = ""
+        self.css_texts: list[str] = []
+
+        self._body_seen = False
+        self._in_style = False
+        self._current_style_parts: list[str] = []
+
+        self._script_mode: str | None = None  # "tailwind_cdn" | "tailwind_config"
+        self._script_src: str | None = None
+        self._script_parts: list[str] = []
+
+        self._capture_target: str | None = None
+        self._capture_depth = 0
+        self._skip_depth = 0
+
+        self.header_parts: list[str] = []
+        self.nav_parts: list[str] = []
+        self.footer_parts: list[str] = []
+
+        self._header_done = False
+        self._nav_done = False
+        self._footer_done = False
+
+    def _active_buffer(self) -> list[str] | None:
+        if self._capture_target == "header":
+            return self.header_parts
+        if self._capture_target == "nav":
+            return self.nav_parts
+        if self._capture_target == "footer":
+            return self.footer_parts
+        return None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        lower = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+
+        if lower == "body" and not self._body_seen:
+            self._body_seen = True
+            raw_cls = attr_map.get("class", "")
+            if raw_cls:
+                self.body_class = _sanitize_body_class(raw_cls)
+
+        if lower == "meta" and self.theme_color is None:
+            if attr_map.get("name", "").strip().lower() == "theme-color":
+                candidate = attr_map.get("content", "").strip()
+                if _HEX_COLOR_RE.fullmatch(candidate):
+                    self.theme_color = candidate.lower()
+
+        if lower == "link":
+            rel_tokens = attr_map.get("rel", "").lower().split()
+            href = attr_map.get("href", "").strip()
+            if "stylesheet" in rel_tokens and href:
+                formatted = _format_attrs(attrs, self._base_url)
+                if 'href="' in formatted:
+                    self.head_assets.append(f"<link{formatted}>")
+
+        if lower == "style" and not self._in_style:
+            self._in_style = True
+            self._current_style_parts = [f"<style{_format_attrs(attrs, self._base_url)}>"]
+
+        if lower == "script" and self._capture_target is None and self._script_mode is None:
+            src_val = attr_map.get("src", "").strip()
+            id_val = attr_map.get("id", "").strip()
+            allowed_cdn = _is_allowed_tailwind_cdn_url(src_val)
+            if allowed_cdn is not None:
+                self._script_mode = "tailwind_cdn"
+                self._script_src = allowed_cdn
+                self._script_parts = []
+                return
+            if id_val == "tailwind-config" and not src_val:
+                self._script_mode = "tailwind_config"
+                self._script_src = None
+                self._script_parts = []
+                return
+
+        if self._capture_target is None:
+            if lower == "header" and not self._header_done:
+                self._capture_target = "header"
+                self._capture_depth = 1
+                self.header_parts.append(f"<header{_format_attrs(attrs, self._base_url)}>")
+                return
+            if lower == "nav" and not self._nav_done and not self._header_done:
+                self._capture_target = "nav"
+                self._capture_depth = 1
+                self.nav_parts.append(f"<nav{_format_attrs(attrs, self._base_url)}>")
+                return
+            if lower == "footer" and not self._footer_done:
+                self._capture_target = "footer"
+                self._capture_depth = 1
+                self.footer_parts.append(f"<footer{_format_attrs(attrs, self._base_url)}>")
+                return
+            return
+
+        if lower in _STRIPPED_BLOCK_TAGS:
+            if lower not in _VOID_TAGS:
+                self._skip_depth += 1
+            return
+
+        if self._skip_depth > 0:
+            if lower not in _VOID_TAGS:
+                self._skip_depth += 1
+            return
+
+        if lower == self._capture_target:
+            self._capture_depth += 1
+
+        buf = self._active_buffer()
+        if buf is not None:
+            buf.append(f"<{lower}{_format_attrs(attrs, self._base_url)}>")
+
+    def handle_endtag(self, tag: str) -> None:
+        lower = tag.lower()
+
+        if lower == "script" and self._script_mode is not None:
+            body = "".join(self._script_parts)
+            if self._script_mode == "tailwind_cdn" and self._script_src and not body.strip():
+                safe_src = html.escape(self._script_src, quote=True)
+                self.head_assets.append(f'<script src="{safe_src}"></script>')
+            elif self._script_mode == "tailwind_config" and _is_safe_tailwind_config(body):
+                self.head_assets.append(f'<script id="tailwind-config">{body.strip()}</script>')
+            self._script_mode = None
+            self._script_src = None
+            self._script_parts = []
+            return
+
+        if lower == "style" and self._in_style:
+            self._in_style = False
+            self._current_style_parts.append("</style>")
+            self.head_assets.append("".join(self._current_style_parts))
+            self._current_style_parts = []
+
+        if self._capture_target is None:
+            return
+
+        if self._skip_depth > 0:
+            self._skip_depth -= 1
+            return
+
+        if lower in _VOID_TAGS:
+            return
+
+        buf = self._active_buffer()
+        if buf is not None:
+            buf.append(f"</{lower}>")
+
+        if lower == self._capture_target:
+            self._capture_depth -= 1
+            if self._capture_depth <= 0:
+                if self._capture_target == "header":
+                    self._header_done = True
+                elif self._capture_target == "nav":
+                    self._nav_done = True
+                elif self._capture_target == "footer":
+                    self._footer_done = True
+                self._capture_target = None
+                self._capture_depth = 0
+
+    def handle_data(self, data: str) -> None:
+        if self._script_mode is not None:
+            self._script_parts.append(data)
+            return
+        if self._in_style:
+            self._current_style_parts.append(data)
+            self.css_texts.append(data)
+        if self._capture_target is not None and self._skip_depth == 0:
+            buf = self._active_buffer()
+            if buf is not None:
+                buf.append(data)
+
+    def handle_entityref(self, name: str) -> None:
+        ref = f"&{name};"
+        if self._script_mode is not None:
+            self._script_parts.append(ref)
+            return
+        if self._in_style:
+            self._current_style_parts.append(ref)
+        if self._capture_target is not None and self._skip_depth == 0:
+            buf = self._active_buffer()
+            if buf is not None:
+                buf.append(ref)
+
+    def handle_charref(self, name: str) -> None:
+        ref = f"&#{name};"
+        if self._script_mode is not None:
+            self._script_parts.append(ref)
+            return
+        if self._in_style:
+            self._current_style_parts.append(ref)
+        if self._capture_target is not None and self._skip_depth == 0:
+            buf = self._active_buffer()
+            if buf is not None:
+                buf.append(ref)
+
+
+def parse_branding_from_html(html_text: str, base_url: str) -> dict[str, str]:
+    """Extract stylesheets, header/nav, footer, body_class, and brand_color from website HTML."""
+    parser = _BrandingHTMLParser(base_url)
+    parser.feed(html_text)
+    parser.close()
+
+    header_html = "".join(parser.header_parts).strip()
+    if not header_html:
+        header_html = "".join(parser.nav_parts).strip()
+    footer_html = "".join(parser.footer_parts).strip()
+    head_assets_html = "\n".join(parser.head_assets).strip()
+
+    brand_color = parser.theme_color
+    if brand_color is None:
+        combined_css = "\n".join(parser.css_texts)
+        match = _CSS_BRAND_VAR_RE.search(combined_css)
+        if match:
+            brand_color = match.group(1).lower()
+    if brand_color is None or not _HEX_COLOR_RE.fullmatch(brand_color):
+        brand_color = DEFAULT_BRAND_COLOR
+
+    return {
+        "head_assets_html": head_assets_html,
+        "header_html": header_html,
+        "footer_html": footer_html,
+        "brand_color": brand_color,
+        "body_class": parser.body_class,
+    }
+
+
+def clone_website_branding(
+    url: str,
+    *,
+    timeout_seconds: float = 15.0,
+    allow_private_hosts: bool = False,
+) -> dict[str, str]:
+    """Fetch a clinic website safely and extract reusable branding fragments."""
+    html_text, final_url = fetch_website_html(
+        url,
+        timeout_seconds=timeout_seconds,
+        allow_private_hosts=allow_private_hosts,
+    )
+    return parse_branding_from_html(html_text, final_url)
+
+```
+
+bridge/bridge.php
+
+```php
+<?php
+declare(strict_types=1);
+
+ini_set('display_errors', '0');
+ini_set('display_startup_errors', '0');
+
+const MAX_REQUEST_BYTES = 1048576; // 1 MiB
+const MAX_TIMESTAMP_DRIFT_SECONDS = 300; // 5 minutes
+const SLUG_PATTERN = '/^[a-z0-9-]{3,80}$/';
+const ALLOWED_TAGS = '<p><h2><h3><h4><ul><ol><li><strong><em><a><br><blockquote><code><pre><table><thead><tbody><tr><th><td><figure><figcaption><img>';
+const DEFAULT_BRAND_COLOR = '#0f766e';
+
+function send_json(int $status, array $payload): never
+{
+    http_response_code($status);
+    header('Content-Type: application/json; charset=utf-8');
+    echo json_encode($payload, JSON_UNESCAPED_SLASHES);
+    exit;
+}
+
+function get_secret(): ?string
+{
+    $secretFile = getenv('CLINIC_BRIDGE_SECRET_FILE');
+    if (is_string($secretFile) && $secretFile !== '') {
+        if (!is_file($secretFile) || !is_readable($secretFile)) {
+            return null;
+        }
+        $content = file_get_contents($secretFile);
+        if ($content === false) {
+            return null;
+        }
+        $trimmed = trim($content);
+        return $trimmed !== '' ? $trimmed : null;
+    }
+
+    $envSecret = getenv('CLINIC_BRIDGE_SECRET');
+    if (is_string($envSecret) && trim($envSecret) !== '') {
+        return trim($envSecret);
+    }
+
+    return null;
+}
+
+function get_expected_clinic_id(): ?string
+{
+    $envClinicId = getenv('CLINIC_BRIDGE_CLINIC_ID');
+    if (is_string($envClinicId) && trim($envClinicId) !== '') {
+        return trim($envClinicId);
+    }
+    return null;
+}
+
+function should_preserve_index(): bool
+{
+    $raw = getenv('CLINIC_BRIDGE_PRESERVE_INDEX');
+    if (!is_string($raw)) {
+        return false;
+    }
+    $normalized = strtolower(trim($raw));
+    return $normalized === '1' || $normalized === 'true';
+}
+
+function get_docroot(): string
+{
+    $envRoot = getenv('CLINIC_BRIDGE_DOCROOT');
+    if (is_string($envRoot) && $envRoot !== '') {
+        $resolved = realpath($envRoot);
+        if ($resolved !== false) {
+            return $resolved;
+        }
+        return rtrim($envRoot, '/\\');
+    }
+
+    $serverRoot = $_SERVER['DOCUMENT_ROOT'] ?? '';
+    if (is_string($serverRoot) && $serverRoot !== '') {
+        $resolved = realpath($serverRoot);
+        if ($resolved !== false) {
+            return $resolved;
+        }
+        return rtrim($serverRoot, '/\\');
+    }
+
+    return __DIR__;
+}
+
+function get_nonce_dir(): string
+{
+    $envNonceDir = getenv('CLINIC_BRIDGE_NONCE_DIR');
+    if (is_string($envNonceDir) && $envNonceDir !== '') {
+        return rtrim($envNonceDir, '/\\');
+    }
+    return rtrim(sys_get_temp_dir(), '/\\') . DIRECTORY_SEPARATOR . 'clinic_bridge_nonces';
+}
+
+function get_state_dir(): string
+{
+    $envStateDir = getenv('CLINIC_BRIDGE_STATE_DIR');
+    if (is_string($envStateDir) && trim($envStateDir) !== '') {
+        return rtrim(trim($envStateDir), '/\\');
+    }
+    return get_nonce_dir();
+}
+
+function get_template_path(): string
+{
+    $envTemplate = getenv('CLINIC_BRIDGE_TEMPLATE');
+    if (is_string($envTemplate) && $envTemplate !== '' && is_file($envTemplate)) {
+        return $envTemplate;
+    }
+    return __DIR__ . DIRECTORY_SEPARATOR . 'template.html';
+}
+
+function get_base_url(): string
+{
+    $envBase = getenv('CLINIC_BRIDGE_BASE_URL');
+    if (is_string($envBase) && trim($envBase) !== '') {
+        $trimmed = rtrim(trim($envBase), '/');
+        if (!is_valid_http_url($trimmed)) {
+            send_json(500, ['ok' => false, 'error' => 'Invalid CLINIC_BRIDGE_BASE_URL']);
+        }
+        return $trimmed;
+    }
+
+    $host = $_SERVER['HTTP_HOST'] ?? '';
+    if (!is_string($host) || $host === '' || !preg_match('/^[a-z0-9.-]+(?::\d{1,5})?$/i', $host)) {
+        send_json(500, ['ok' => false, 'error' => 'Invalid or missing HTTP_HOST']);
+    }
+
+    $scheme = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https' : 'http';
+    return $scheme . '://' . $host;
+}
+
+function is_valid_http_url(string $url): bool
+{
+    if (preg_match('/[\x00-\x1F\x7F\s]/', $url) === 1) {
+        return false;
+    }
+    if (filter_var($url, FILTER_VALIDATE_URL) === false) {
+        return false;
+    }
+    $scheme = strtolower((string)parse_url($url, PHP_URL_SCHEME));
+    $host = (string)parse_url($url, PHP_URL_HOST);
+    return ($scheme === 'http' || $scheme === 'https') && $host !== '';
+}
+
+function is_valid_canonical_url(string $url, string $baseUrl): bool
+{
+    if (!is_valid_http_url($url)) {
+        return false;
+    }
+    $urlScheme = strtolower((string)parse_url($url, PHP_URL_SCHEME));
+    $urlHost = strtolower((string)parse_url($url, PHP_URL_HOST));
+    $urlPort = parse_url($url, PHP_URL_PORT);
+
+    $baseScheme = strtolower((string)parse_url($baseUrl, PHP_URL_SCHEME));
+    $baseHost = strtolower((string)parse_url($baseUrl, PHP_URL_HOST));
+    $basePort = parse_url($baseUrl, PHP_URL_PORT);
+
+    $effectiveUrlPort = $urlPort ?? ($urlScheme === 'https' ? 443 : 80);
+    $effectiveBasePort = $basePort ?? ($baseScheme === 'https' ? 443 : 80);
+
+    return $urlScheme === $baseScheme
+        && $urlHost === $baseHost
+        && $effectiveUrlPort === $effectiveBasePort;
+}
+
+function get_header_value(string $name): string
+{
+    $serverKey = 'HTTP_' . strtoupper(str_replace('-', '_', $name));
+    if (isset($_SERVER[$serverKey]) && is_string($_SERVER[$serverKey])) {
+        return trim($_SERVER[$serverKey]);
+    }
+    return '';
+}
+
+function validate_and_consume_nonce(string $nonce, int $now): bool
+{
+    if (!preg_match('/^[a-fA-F0-9]{16,128}$/', $nonce)) {
+        return false;
+    }
+
+    $dir = get_nonce_dir();
+    if (!is_dir($dir) && !mkdir($dir, 0700, true) && !is_dir($dir)) {
+        return false;
+    }
+
+    $storePath = $dir . DIRECTORY_SEPARATOR . 'nonces.json';
+    $fh = fopen($storePath, 'c+');
+    if ($fh === false) {
+        return false;
+    }
+
+    try {
+        if (!flock($fh, LOCK_EX)) {
+            return false;
+        }
+        rewind($fh);
+        $raw = stream_get_contents($fh);
+        $records = [];
+        if (is_string($raw) && trim($raw) !== '') {
+            $decoded = json_decode($raw, true);
+            if (is_array($decoded)) {
+                $records = $decoded;
+            }
+        }
+
+        $cutoff = $now - MAX_TIMESTAMP_DRIFT_SECONDS;
+        $pruned = [];
+        foreach ($records as $existingNonce => $ts) {
+            if (is_string($existingNonce) && is_int($ts) && $ts >= $cutoff) {
+                $pruned[$existingNonce] = $ts;
+            }
+        }
+
+        if (isset($pruned[$nonce])) {
+            return false;
+        }
+
+        $pruned[$nonce] = $now;
+        $encoded = json_encode($pruned, JSON_PRETTY_PRINT);
+        if ($encoded === false) {
+            return false;
+        }
+
+        ftruncate($fh, 0);
+        rewind($fh);
+        fwrite($fh, $encoded);
+        fflush($fh);
+        return true;
+    } finally {
+        flock($fh, LOCK_UN);
+        fclose($fh);
+    }
+}
+
+function is_valid_slug(string $slug): bool
+{
+    if (str_contains($slug, '/') || str_contains($slug, '\\') || str_contains($slug, '..')) {
+        return false;
+    }
+    return preg_match(SLUG_PATTERN, $slug) === 1;
+}
+
+function sanitize_href(string $rawHref): ?string
+{
+    $cleaned = preg_replace('/[\x00-\x20\x7F]+/', '', $rawHref);
+    if (!is_string($cleaned) || $cleaned === '') {
+        return null;
+    }
+
+    if (str_starts_with($cleaned, '/')) {
+        if (str_starts_with($cleaned, '//')) {
+            return null;
+        }
+        return $cleaned;
+    }
+
+    $colonPos = strpos($cleaned, ':');
+    if ($colonPos === false) {
+        return null;
+    }
+
+    $scheme = strtolower(substr($cleaned, 0, $colonPos));
+    if ($scheme === 'http' || $scheme === 'https') {
+        if (filter_var($cleaned, FILTER_VALIDATE_URL) === false) {
+            return null;
+        }
+        $parsedScheme = strtolower((string)parse_url($cleaned, PHP_URL_SCHEME));
+        $parsedHost = (string)parse_url($cleaned, PHP_URL_HOST);
+        if (($parsedScheme !== 'http' && $parsedScheme !== 'https') || $parsedHost === '') {
+            return null;
+        }
+        return $cleaned;
+    }
+
+    if ($scheme === 'mailto') {
+        $addr = substr($cleaned, $colonPos + 1);
+        if ($addr === '' || str_contains($addr, '?') || str_contains($addr, '#')) {
+            return null;
+        }
+        if (filter_var($addr, FILTER_VALIDATE_EMAIL) === false) {
+            return null;
+        }
+        return 'mailto:' . $addr;
+    }
+
+    return null;
+}
+
+function sanitize_html(string $html): string
+{
+    $stripped = strip_tags($html, ALLOWED_TAGS);
+    if (trim($stripped) === '') {
+        return '';
+    }
+
+    $dom = new DOMDocument();
+    $previousUseErrors = libxml_use_internal_errors(true);
+    $wrapped = '<!DOCTYPE html><html><body><div id="__root__">' . $stripped . '</div></body></html>';
+    $loaded = @$dom->loadHTML('<?xml encoding="utf-8" ?>' . $wrapped, LIBXML_HTML_NOIMPLIED | LIBXML_HTML_NODEFDTD);
+    libxml_clear_errors();
+    libxml_use_internal_errors($previousUseErrors);
+
+    if (!$loaded) {
+        return htmlspecialchars(strip_tags($html), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+    }
+
+    $xpath = new DOMXPath($dom);
+    foreach ($xpath->query('//script|//style|//iframe|//object|//embed|//form|//input|//meta|//link') ?: [] as $dangerous) {
+        if ($dangerous->parentNode !== null) {
+            $dangerous->parentNode->removeChild($dangerous);
+        }
+    }
+
+    foreach ($xpath->query('//@*') ?: [] as $attr) {
+        if (!$attr instanceof DOMAttr) {
+            continue;
+        }
+        $attrName = strtolower($attr->name);
+        $parentTag = $attr->ownerElement ? strtolower($attr->ownerElement->tagName) : '';
+        if (str_starts_with($attrName, 'on') || $attrName === 'style') {
+            $attr->ownerElement?->removeAttributeNode($attr);
+            continue;
+        }
+        if ($attrName === 'href') {
+            if ($parentTag !== 'a') {
+                $attr->ownerElement?->removeAttributeNode($attr);
+                continue;
+            }
+            $safeHref = sanitize_href($attr->value);
+            if ($safeHref === null) {
+                $attr->ownerElement?->removeAttributeNode($attr);
+                continue;
+            }
+            $attr->value = $safeHref;
+            $scheme = strtolower((string)parse_url($safeHref, PHP_URL_SCHEME));
+            if ($scheme === 'http' || $scheme === 'https') {
+                $attr->ownerElement?->setAttribute('rel', 'noopener noreferrer');
+            }
+            continue;
+        }
+        if ($attrName === 'src') {
+            if ($parentTag !== 'img') {
+                $attr->ownerElement?->removeAttributeNode($attr);
+                continue;
+            }
+            $cleanedSrc = trim($attr->value);
+            if (!is_valid_http_url($cleanedSrc)) {
+                $attr->ownerElement?->removeAttributeNode($attr);
+                continue;
+            }
+            $attr->value = $cleanedSrc;
+            continue;
+        }
+        if ($attrName === 'class') {
+            if (!in_array($parentTag, ['figure', 'figcaption', 'img'], true)
+                || preg_match('/^[a-zA-Z0-9 _-]+$/', $attr->value) !== 1) {
+                $attr->ownerElement?->removeAttributeNode($attr);
+            }
+            continue;
+        }
+        if ($attrName === 'alt') {
+            if ($parentTag !== 'img') {
+                $attr->ownerElement?->removeAttributeNode($attr);
+            }
+            continue;
+        }
+        if ($attrName === 'id' && $parentTag === 'div' && $attr->value === '__root__') {
+            continue;
+        }
+        if ($attrName !== 'rel' || $parentTag !== 'a') {
+            $attr->ownerElement?->removeAttributeNode($attr);
+        }
+    }
+
+    foreach ($xpath->query('//img') ?: [] as $imgNode) {
+        if ($imgNode instanceof DOMElement && !$imgNode->hasAttribute('src')) {
+            $imgNode->parentNode?->removeChild($imgNode);
+        }
+    }
+
+    $root = $dom->getElementById('__root__');
+    if ($root === null) {
+        return '';
+    }
+
+    $out = '';
+    foreach ($root->childNodes as $child) {
+        $out .= $dom->saveHTML($child);
+    }
+    return $out;
+}
+
+function has_balanced_braces(string $text): bool
+{
+    $depth = 0;
+    $inString = null;
+    $escaped = false;
+    $started = false;
+    $endIdx = -1;
+    $len = strlen($text);
+
+    for ($i = 0; $i < $len; $i++) {
+        $ch = $text[$i];
+        if ($inString !== null) {
+            if ($escaped) {
+                $escaped = false;
+            } elseif ($ch === '\\') {
+                $escaped = true;
+            } elseif ($ch === $inString) {
+                $inString = null;
+            }
+            continue;
+        }
+
+        if ($ch === "'" || $ch === '"') {
+            $inString = $ch;
+        } elseif ($ch === '{') {
+            $started = true;
+            $depth++;
+        } elseif ($ch === '}') {
+            $depth--;
+            if ($depth < 0) {
+                return false;
+            }
+            if ($depth === 0 && $started) {
+                $endIdx = $i;
+                break;
+            }
+        }
+    }
+
+    if (!$started || $depth !== 0 || $inString !== null || $endIdx === -1) {
+        return false;
+    }
+
+    $trailing = trim(substr($text, $endIdx + 1));
+    return $trailing === '' || $trailing === ';';
+}
+
+function is_safe_tailwind_config(string $rawBody): bool
+{
+    $trimmed = trim($rawBody);
+    if ($trimmed === '') {
+        return false;
+    }
+    if (preg_match('/^tailwind\.config\s*=\s*\{/', $trimmed) !== 1) {
+        return false;
+    }
+    if (preg_match('/(<|>|<\/|\beval\s*\(|\bFunction\s*\(|\bimport\s*\(|;\s*function\b|\bdocument\.|\bwindow\.|\bfetch\s*\()/i', $trimmed) === 1) {
+        return false;
+    }
+    $braceStart = strpos($trimmed, '{');
+    if ($braceStart === false) {
+        return false;
+    }
+    return has_balanced_braces(substr($trimmed, $braceStart));
+}
+
+function is_allowed_tailwind_head_script(DOMElement $node): bool
+{
+    $src = trim($node->getAttribute('src'));
+    $id = trim($node->getAttribute('id'));
+    $body = $node->textContent ?? '';
+
+    if ($src !== '') {
+        if (trim($body) !== '') {
+            return false;
+        }
+        if (!is_valid_http_url($src)) {
+            return false;
+        }
+        $scheme = strtolower((string)parse_url($src, PHP_URL_SCHEME));
+        $host = strtolower((string)parse_url($src, PHP_URL_HOST));
+        if ($scheme !== 'https' || $host !== 'cdn.tailwindcss.com') {
+            return false;
+        }
+        // Strip all attributes except src
+        $attrNames = [];
+        foreach ($node->attributes as $attr) {
+            if ($attr instanceof DOMAttr) {
+                $attrNames[] = $attr->name;
+            }
+        }
+        foreach ($attrNames as $name) {
+            $node->removeAttribute($name);
+        }
+        $node->setAttribute('src', $src);
+        return true;
+    }
+
+    if ($id === 'tailwind-config' && is_safe_tailwind_config($body)) {
+        $attrNames = [];
+        foreach ($node->attributes as $attr) {
+            if ($attr instanceof DOMAttr) {
+                $attrNames[] = $attr->name;
+            }
+        }
+        foreach ($attrNames as $name) {
+            $node->removeAttribute($name);
+        }
+        $node->setAttribute('id', 'tailwind-config');
+        return true;
+    }
+
+    return false;
+}
+
+function sanitize_branding_fragment(string $html, bool $allowHeadTags): string
+{
+    if (trim($html) === '') {
+        return '';
+    }
+    $dom = new DOMDocument();
+    $previousUseErrors = libxml_use_internal_errors(true);
+    $wrapped = '<!DOCTYPE html><html><body><div id="__brand__">' . $html . '</div></body></html>';
+    $loaded = @$dom->loadHTML('<?xml encoding="utf-8" ?>' . $wrapped, LIBXML_HTML_NOIMPLIED | LIBXML_HTML_NODEFDTD);
+    libxml_clear_errors();
+    libxml_use_internal_errors($previousUseErrors);
+    if (!$loaded) {
+        return '';
+    }
+
+    $xpath = new DOMXPath($dom);
+    $blockedQuery = $allowHeadTags
+        ? '//iframe|//object|//embed'
+        : '//script|//iframe|//object|//embed|//style|//link|//meta';
+    foreach ($xpath->query($blockedQuery) ?: [] as $node) {
+        $node->parentNode?->removeChild($node);
+    }
+
+    if ($allowHeadTags) {
+        foreach ($xpath->query('//script') ?: [] as $scriptNode) {
+            if (!$scriptNode instanceof DOMElement || !is_allowed_tailwind_head_script($scriptNode)) {
+                $scriptNode->parentNode?->removeChild($scriptNode);
+            }
+        }
+    }
+
+    foreach ($xpath->query('//@*') ?: [] as $attr) {
+        if (!$attr instanceof DOMAttr) {
+            continue;
+        }
+        $name = strtolower($attr->name);
+        if (str_starts_with($name, 'on')) {
+            $attr->ownerElement?->removeAttributeNode($attr);
+            continue;
+        }
+        if ($name === 'href' || $name === 'src') {
+            $val = trim($attr->value);
+            $lower = strtolower($val);
+            if (str_starts_with($lower, 'javascript:') || str_starts_with($lower, 'vbscript:') || str_starts_with($lower, 'data:')) {
+                $attr->ownerElement?->removeAttributeNode($attr);
+            }
+        }
+    }
+
+    $root = $dom->getElementById('__brand__');
+    if ($root === null) {
+        return '';
+    }
+    $out = '';
+    foreach ($root->childNodes as $child) {
+        $out .= $dom->saveHTML($child);
+    }
+    return $out;
+}
+
+function sanitize_body_class(string $rawClass): string
+{
+    $cleaned = preg_replace('/[^a-zA-Z0-9 _:\\/-]+/', '', $rawClass);
+    if (!is_string($cleaned)) {
+        return '';
+    }
+    $collapsed = preg_replace('/\s+/', ' ', trim($cleaned));
+    return is_string($collapsed) ? $collapsed : '';
+}
+
+function sanitize_branding(mixed $rawBranding): array
+{
+    $result = [
+        'head_assets_html' => '',
+        'header_html' => '',
+        'footer_html' => '',
+        'brand_color' => DEFAULT_BRAND_COLOR,
+        'body_class' => '',
+    ];
+    if (!is_array($rawBranding)) {
+        return $result;
+    }
+
+    $color = trim((string)($rawBranding['brand_color'] ?? ''));
+    if (preg_match('/^#[0-9a-fA-F]{6}$/', $color) === 1) {
+        $result['brand_color'] = strtolower($color);
+    }
+
+    if (isset($rawBranding['head_assets_html']) && is_string($rawBranding['head_assets_html'])) {
+        $result['head_assets_html'] = sanitize_branding_fragment($rawBranding['head_assets_html'], true);
+    }
+    if (isset($rawBranding['header_html']) && is_string($rawBranding['header_html'])) {
+        $result['header_html'] = sanitize_branding_fragment($rawBranding['header_html'], false);
+    }
+    if (isset($rawBranding['footer_html']) && is_string($rawBranding['footer_html'])) {
+        $result['footer_html'] = sanitize_branding_fragment($rawBranding['footer_html'], false);
+    }
+    if (isset($rawBranding['body_class']) && is_string($rawBranding['body_class'])) {
+        $result['body_class'] = sanitize_body_class($rawBranding['body_class']);
+    }
+
+    return $result;
+}
+
+function build_faq_html(array $faqs): string
+{
+    $items = [];
+    foreach ($faqs as $item) {
+        if (!is_array($item)) {
+            continue;
+        }
+        $q = trim((string)($item['question'] ?? ''));
+        $a = trim((string)($item['answer'] ?? ''));
+        if ($q === '' || $a === '') {
+            continue;
+        }
+        $safeQ = htmlspecialchars($q, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+        $safeA = htmlspecialchars($a, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+        $items[] = "      <details class=\"bt-faq-accordion\">\n"
+            . "        <summary>{$safeQ}</summary>\n"
+            . "        <div class=\"bt-faq-answer\"><p>{$safeA}</p></div>\n"
+            . "      </details>";
+    }
+    if (count($items) === 0) {
+        return '';
+    }
+    return "<section class=\"bt-faq-section\">\n"
+        . "      <h2>Frequently Asked Questions</h2>\n"
+        . implode("\n", $items)
+        . "\n    </section>";
+}
+
+function compute_reading_time(string $cleanBodyHtml): string
+{
+    $plain = trim(strip_tags($cleanBodyHtml));
+    $words = $plain === '' ? 0 : str_word_count($plain);
+    $minutes = max(1, (int)ceil($words / 200));
+    return $minutes . ' min read';
+}
+
+function format_published_date(string $publishedAt, int $fallbackTs): string
+{
+    $parsed = strtotime($publishedAt);
+    $ts = ($parsed !== false) ? $parsed : $fallbackTs;
+    return gmdate('M j, Y', $ts);
+}
+
+function encode_json_ld(array $data): string
+{
+    $flags = JSON_UNESCAPED_SLASHES
+        | JSON_UNESCAPED_UNICODE
+        | JSON_HEX_TAG
+        | JSON_HEX_AMP
+        | JSON_HEX_APOS
+        | JSON_HEX_QUOT;
+    $encoded = json_encode($data, $flags);
+    if ($encoded === false) {
+        send_json(500, ['ok' => false, 'error' => 'Failed to encode JSON-LD']);
+    }
+    return $encoded;
+}
+
+function build_json_ld(
+    string $title,
+    string $metaDescription,
+    string $canonicalUrl,
+    string $publishedAt,
+    string $authorName,
+    array $faqs
+): string {
+    $blogPosting = [
+        '@context' => 'https://schema.org',
+        '@type' => 'BlogPosting',
+        'headline' => $title,
+        'description' => $metaDescription,
+        'mainEntityOfPage' => [
+            '@type' => 'WebPage',
+            '@id' => $canonicalUrl,
+        ],
+        'url' => $canonicalUrl,
+        'datePublished' => $publishedAt,
+        'author' => [
+            '@type' => 'Organization',
+            'name' => $authorName,
+        ],
+    ];
+
+    $scripts = [
+        '<script type="application/ld+json">'
+        . encode_json_ld($blogPosting)
+        . '</script>',
+    ];
+
+    $faqEntities = [];
+    foreach ($faqs as $item) {
+        if (!is_array($item)) {
+            continue;
+        }
+        $q = trim((string)($item['question'] ?? ''));
+        $a = trim((string)($item['answer'] ?? ''));
+        if ($q !== '' && $a !== '') {
+            $faqEntities[] = [
+                '@type' => 'Question',
+                'name' => $q,
+                'acceptedAnswer' => [
+                    '@type' => 'Answer',
+                    'text' => $a,
+                ],
+            ];
+        }
+    }
+
+    if (count($faqEntities) > 0) {
+        $faqPage = [
+            '@context' => 'https://schema.org',
+            '@type' => 'FAQPage',
+            'mainEntity' => $faqEntities,
+        ];
+        $scripts[] = '<script type="application/ld+json">'
+            . encode_json_ld($faqPage)
+            . '</script>';
+    }
+
+    return implode("\n  ", $scripts);
+}
+
+function ensure_blog_dir(string $docroot): string
+{
+    $blogDir = $docroot . DIRECTORY_SEPARATOR . 'blog';
+    if (!is_dir($blogDir) && !mkdir($blogDir, 0755, true) && !is_dir($blogDir)) {
+        send_json(500, ['ok' => false, 'error' => 'Failed to create /blog directory']);
+    }
+    $resolvedBlog = realpath($blogDir);
+    if ($resolvedBlog === false) {
+        send_json(500, ['ok' => false, 'error' => 'Failed to resolve /blog directory']);
+    }
+    return $resolvedBlog;
+}
+
+function ensure_state_dir(): string
+{
+    $stateDir = get_state_dir();
+    if (!is_dir($stateDir) && !mkdir($stateDir, 0700, true) && !is_dir($stateDir)) {
+        send_json(500, ['ok' => false, 'error' => 'Failed to create state directory']);
+    }
+    $resolvedState = realpath($stateDir);
+    if ($resolvedState === false) {
+        send_json(500, ['ok' => false, 'error' => 'Failed to resolve state directory']);
+    }
+    return $resolvedState;
+}
+
+function acquire_manifest_lock(string $resolvedStateDir)
+{
+    $lockPath = $resolvedStateDir . DIRECTORY_SEPARATOR . '.posts_manifest.lock';
+    $fh = fopen($lockPath, 'c+');
+    if ($fh === false) {
+        send_json(500, ['ok' => false, 'error' => 'Failed to open manifest lock file']);
+    }
+    if (!flock($fh, LOCK_EX)) {
+        fclose($fh);
+        send_json(500, ['ok' => false, 'error' => 'Failed to acquire manifest lock']);
+    }
+    return $fh;
+}
+
+function release_manifest_lock($fh): void
+{
+    if (is_resource($fh)) {
+        flock($fh, LOCK_UN);
+        fclose($fh);
+    }
+}
+
+function resolve_post_dir(string $resolvedBlogDir, string $slug): string
+{
+    $targetDir = $resolvedBlogDir . DIRECTORY_SEPARATOR . $slug;
+    $parentReal = realpath(dirname($targetDir));
+    if ($parentReal === false || $parentReal !== $resolvedBlogDir) {
+        send_json(400, ['ok' => false, 'error' => 'Invalid slug path']);
+    }
+    return $targetDir;
+}
+
+function load_manifest_unlocked(string $resolvedStateDir): array
+{
+    $manifestPath = $resolvedStateDir . DIRECTORY_SEPARATOR . '.posts_manifest.json';
+    if (!is_file($manifestPath)) {
+        return [];
+    }
+    $raw = file_get_contents($manifestPath);
+    if ($raw === false) {
+        send_json(500, ['ok' => false, 'error' => 'Failed to read manifest']);
+    }
+    if (trim($raw) === '') {
+        return [];
+    }
+    $decoded = json_decode($raw, true);
+    if (!is_array($decoded)) {
+        send_json(500, ['ok' => false, 'error' => 'Corrupt manifest JSON']);
+    }
+    return $decoded;
+}
+
+function atomic_write_file(string $targetPath, string $content): void
+{
+    $dir = dirname($targetPath);
+    $tmpName = tempnam($dir, '.tmp_bridge_');
+    if ($tmpName === false) {
+        send_json(500, ['ok' => false, 'error' => 'Failed to create temporary file']);
+    }
+
+    $written = file_put_contents($tmpName, $content);
+    if ($written === false || $written !== strlen($content)) {
+        unlink($tmpName);
+        send_json(500, ['ok' => false, 'error' => 'Failed to write temporary file']);
+    }
+
+    chmod($tmpName, 0644);
+    if (!rename($tmpName, $targetPath)) {
+        unlink($tmpName);
+        send_json(500, ['ok' => false, 'error' => 'Failed to atomically replace target file']);
+    }
+}
+
+function save_manifest_and_feeds_unlocked(
+    string $resolvedStateDir,
+    string $resolvedBlogDir,
+    array $entries,
+    string $baseUrl,
+    ?array $branding = null
+): void {
+    $manifestPath = $resolvedStateDir . DIRECTORY_SEPARATOR . '.posts_manifest.json';
+    ksort($entries);
+    $encodedManifest = json_encode($entries, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
+    if ($encodedManifest === false) {
+        send_json(500, ['ok' => false, 'error' => 'Failed to encode manifest JSON']);
+    }
+    atomic_write_file($manifestPath, $encodedManifest);
+
+    $preserveIndex = should_preserve_index();
+    $indexPath = $resolvedBlogDir . DIRECTORY_SEPARATOR . 'index.html';
+    $sitemapPath = $resolvedBlogDir . DIRECTORY_SEPARATOR . 'sitemap.xml';
+
+    $brand = $branding ?? [
+        'head_assets_html' => '',
+        'header_html' => '',
+        'footer_html' => '',
+        'brand_color' => DEFAULT_BRAND_COLOR,
+        'body_class' => '',
+    ];
+
+    $cardsHtml = [];
+    $sitemapUrls = [];
+    foreach ($entries as $slug => $meta) {
+        if (!is_array($meta)) {
+            continue;
+        }
+        $title = htmlspecialchars((string)($meta['title'] ?? $slug), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+        $desc = htmlspecialchars((string)($meta['description'] ?? ''), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+        $url = htmlspecialchars((string)($meta['url'] ?? ($baseUrl . '/blog/' . $slug . '/index.html')), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+        $cardsHtml[] = "      <article class=\"bt-card\">\n"
+            . "        <h2><a href=\"{$url}\">{$title}</a></h2>\n"
+            . "        <p>{$desc}</p>\n"
+            . "        <a class=\"bt-card-link\" href=\"{$url}\">Read article &rarr;</a>\n"
+            . "      </article>";
+
+        $sitemapUrls[] = "  <url>\n    <loc>{$url}</loc>\n  </url>";
+    }
+
+    if (!$preserveIndex || !is_file($indexPath)) {
+        $safeColor = htmlspecialchars((string)$brand['brand_color'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+        $safeBodyClass = htmlspecialchars((string)$brand['body_class'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+        $headAssets = (string)$brand['head_assets_html'];
+        $headerHtml = (string)$brand['header_html'];
+        $footerHtml = (string)$brand['footer_html'];
+
+        $indexHtml = "<!doctype html>\n<html lang=\"en\">\n<head>\n"
+            . "  <meta charset=\"utf-8\">\n"
+            . "  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
+            . "  <title>Clinic Blog</title>\n"
+            . "  {$headAssets}\n"
+            . "  <style>\n"
+            . "    :root { --clinic-brand-color: {$safeColor}; }\n"
+            . "    main.bt-index-main { max-width: 1120px; margin: 0 auto; padding: 96px 24px 72px; color: inherit; }\n"
+            . "    main.bt-index-main h1 { font-size: 2.25rem; margin-bottom: 2rem; color: inherit; }\n"
+            . "    .bt-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 1.5rem; }\n"
+            . "    .bt-card { border: 1px solid rgba(128, 128, 128, 0.2); border-radius: 12px; padding: 1.5rem; display: flex; flex-direction: column; justify-content: space-between; }\n"
+            . "    .bt-card h2 { font-size: 1.25rem; margin: 0 0 0.75rem; line-height: 1.35; }\n"
+            . "    .bt-card h2 a { color: inherit; text-decoration: none; }\n"
+            . "    .bt-card h2 a:hover { color: var(--clinic-brand-color); }\n"
+            . "    .bt-card p { opacity: 0.85; line-height: 1.6; margin: 0 0 1rem; }\n"
+            . "    .bt-card-link { color: var(--clinic-brand-color); font-weight: 600; text-decoration: none; }\n"
+            . "  </style>\n"
+            . "</head>\n<body class=\"{$safeBodyClass}\">\n"
+            . "  {$headerHtml}\n"
+            . "  <main class=\"bt-index-main\">\n"
+            . "    <h1>Clinic Blog</h1>\n"
+            . "    <div class=\"bt-grid\">\n"
+            . implode("\n", $cardsHtml)
+            . "\n    </div>\n"
+            . "  </main>\n"
+            . "  {$footerHtml}\n"
+            . "</body>\n</html>\n";
+        atomic_write_file($indexPath, $indexHtml);
+    }
+
+    if (!$preserveIndex || !is_file($sitemapPath)) {
+        $sitemapXml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n"
+            . implode("\n", $sitemapUrls)
+            . "\n</urlset>\n";
+        atomic_write_file($sitemapPath, $sitemapXml);
+    }
+}
+
+function delete_directory_recursive(string $dir): void
+{
+    if (!is_dir($dir)) {
+        return;
+    }
+    $items = scandir($dir);
+    if ($items === false) {
+        send_json(500, ['ok' => false, 'error' => 'Failed to list directory contents']);
+    }
+    foreach ($items as $item) {
+        if ($item === '.' || $item === '..') {
+            continue;
+        }
+        $path = $dir . DIRECTORY_SEPARATOR . $item;
+        if (is_dir($path) && !is_link($path)) {
+            delete_directory_recursive($path);
+        } elseif (!unlink($path)) {
+            send_json(500, ['ok' => false, 'error' => 'Failed to remove file during cleanup']);
+        }
+    }
+    if (!rmdir($dir)) {
+        send_json(500, ['ok' => false, 'error' => 'Failed to remove directory during cleanup']);
+    }
+}
+
+if (($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'POST') {
+    send_json(405, ['ok' => false, 'error' => 'Method not allowed']);
+}
+
+$contentLengthHeader = $_SERVER['CONTENT_LENGTH'] ?? null;
+if (is_numeric($contentLengthHeader) && (int)$contentLengthHeader > MAX_REQUEST_BYTES) {
+    send_json(413, ['ok' => false, 'error' => 'Request body too large']);
+}
+
+$rawBody = file_get_contents('php://input');
+if ($rawBody === false) {
+    send_json(400, ['ok' => false, 'error' => 'Unable to read request body']);
+}
+if (strlen($rawBody) > MAX_REQUEST_BYTES) {
+    send_json(413, ['ok' => false, 'error' => 'Request body too large']);
+}
+
+$secret = get_secret();
+if ($secret === null) {
+    send_json(500, ['ok' => false, 'error' => 'Bridge secret not configured']);
+}
+
+$signature = get_header_value('X-Signature');
+$timestampRaw = get_header_value('X-Timestamp');
+$nonce = get_header_value('X-Nonce');
+
+if ($signature === '' || $timestampRaw === '' || $nonce === '') {
+    send_json(401, ['ok' => false, 'error' => 'Missing authentication headers']);
+}
+
+if (!preg_match('/^-?\d+$/', $timestampRaw)) {
+    send_json(401, ['ok' => false, 'error' => 'Invalid timestamp header']);
+}
+
+$now = time();
+$timestamp = (int)$timestampRaw;
+if (abs($now - $timestamp) > MAX_TIMESTAMP_DRIFT_SECONDS) {
+    send_json(401, ['ok' => false, 'error' => 'Timestamp outside allowed window']);
+}
+
+$method = strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'POST'));
+$requestUri = (string)($_SERVER['REQUEST_URI'] ?? '/');
+$requestPath = parse_url($requestUri, PHP_URL_PATH);
+$canonicalPath = (is_string($requestPath) && $requestPath !== '') ? $requestPath : '/';
+$canonicalSigningInput = $method . "\n" . $canonicalPath . "\n" . $timestampRaw . "\n" . $nonce . "\n" . $rawBody;
+
+$expectedSignature = hash_hmac('sha256', $canonicalSigningInput, $secret);
+if (!hash_equals($expectedSignature, strtolower($signature))) {
+    send_json(401, ['ok' => false, 'error' => 'Invalid signature']);
+}
+
+if (!validate_and_consume_nonce($nonce, $now)) {
+    send_json(409, ['ok' => false, 'error' => 'Nonce already used or invalid']);
+}
+
+$payload = json_decode($rawBody, true);
+if (!is_array($payload)) {
+    send_json(400, ['ok' => false, 'error' => 'Invalid JSON payload']);
+}
+
+$expectedClinicId = get_expected_clinic_id();
+if ($expectedClinicId !== null) {
+    $providedClinicId = $payload['clinic_id'] ?? null;
+    if (!is_string($providedClinicId) || trim($providedClinicId) === '' || !hash_equals($expectedClinicId, trim($providedClinicId))) {
+        send_json(403, ['ok' => false, 'error' => 'Invalid or missing clinic_id']);
+    }
+}
+
+$action = (string)($payload['action'] ?? '');
+$slug = (string)($payload['slug'] ?? '');
+
+if (!is_valid_slug($slug)) {
+    send_json(400, ['ok' => false, 'error' => 'Invalid slug format']);
+}
+
+$docroot = get_docroot();
+$resolvedBlogDir = ensure_blog_dir($docroot);
+$resolvedStateDir = ensure_state_dir();
+$baseUrl = get_base_url();
+$postDir = resolve_post_dir($resolvedBlogDir, $slug);
+$postIndexPath = $postDir . DIRECTORY_SEPARATOR . 'index.html';
+$publicUrl = $baseUrl . '/blog/' . $slug . '/index.html';
+
+if ($action === 'verify') {
+    $exists = is_file($postIndexPath);
+    send_json(200, [
+        'ok' => true,
+        'action' => 'verify',
+        'slug' => $slug,
+        'url' => $publicUrl,
+        'exists' => $exists,
+        'status_code' => $exists ? 200 : 404,
+    ]);
+}
+
+if ($action === 'unpublish') {
+    $lockHandle = acquire_manifest_lock($resolvedStateDir);
+    try {
+        delete_directory_recursive($postDir);
+        $entries = load_manifest_unlocked($resolvedStateDir);
+        $removed = isset($entries[$slug]);
+        unset($entries[$slug]);
+        save_manifest_and_feeds_unlocked($resolvedStateDir, $resolvedBlogDir, $entries, $baseUrl);
+    } finally {
+        release_manifest_lock($lockHandle);
+    }
+    send_json(200, [
+        'ok' => true,
+        'action' => 'unpublish',
+        'slug' => $slug,
+        'url' => $publicUrl,
+        'removed' => $removed || !is_file($postIndexPath),
+    ]);
+}
+
+if ($action !== 'publish' && $action !== 'update') {
+    send_json(400, ['ok' => false, 'error' => 'Unsupported action']);
+}
+
+$title = trim((string)($payload['title'] ?? ''));
+$metaDescription = trim((string)($payload['meta_description'] ?? ''));
+$bodyHtmlRaw = (string)($payload['body_html'] ?? '');
+$canonicalUrl = trim((string)($payload['canonical_url'] ?? ''));
+if ($canonicalUrl === '') {
+    $canonicalUrl = $publicUrl;
+} elseif (!is_valid_canonical_url($canonicalUrl, $baseUrl)) {
+    send_json(400, ['ok' => false, 'error' => 'Invalid canonical_url']);
+}
+$publishedAt = trim((string)($payload['published_at'] ?? ''));
+if ($publishedAt === '') {
+    $publishedAt = gmdate('c', $now);
+}
+$authorName = trim((string)($payload['author_name'] ?? ''));
+if ($authorName === '') {
+    $authorName = 'Clinic Editorial Team';
+}
+$faqs = is_array($payload['faqs'] ?? null) ? $payload['faqs'] : [];
+$branding = sanitize_branding($payload['branding'] ?? null);
+
+if ($title === '' || $bodyHtmlRaw === '') {
+    send_json(400, ['ok' => false, 'error' => 'title and body_html are required']);
+}
+
+$templatePath = get_template_path();
+$template = file_get_contents($templatePath);
+if ($template === false) {
+    send_json(500, ['ok' => false, 'error' => 'Failed to read template.html']);
+}
+
+if (!is_dir($postDir) && !mkdir($postDir, 0755, true) && !is_dir($postDir)) {
+    send_json(500, ['ok' => false, 'error' => 'Failed to create post directory']);
+}
+
+$cleanBodyHtml = sanitize_html($bodyHtmlRaw);
+$faqHtml = build_faq_html($faqs);
+$readingTime = compute_reading_time($cleanBodyHtml);
+$publishedDate = format_published_date($publishedAt, $now);
+$jsonLdHtml = build_json_ld(
+    $title,
+    $metaDescription,
+    $canonicalUrl,
+    $publishedAt,
+    $authorName,
+    $faqs
+);
+
+$rendered = strtr($template, [
+    '{{TITLE}}' => htmlspecialchars($title, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'),
+    '{{META_DESCRIPTION}}' => htmlspecialchars($metaDescription, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'),
+    '{{CANONICAL_URL}}' => htmlspecialchars($canonicalUrl, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'),
+    '{{BODY_HTML}}' => $cleanBodyHtml,
+    '{{FAQ_HTML}}' => $faqHtml,
+    '{{AUTHOR_NAME}}' => htmlspecialchars($authorName, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'),
+    '{{PUBLISHED_DATE}}' => htmlspecialchars($publishedDate, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'),
+    '{{READING_TIME}}' => htmlspecialchars($readingTime, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'),
+    '{{JSON_LD}}' => $jsonLdHtml,
+    '{{HEAD_ASSETS}}' => $branding['head_assets_html'],
+    '{{HEADER_HTML}}' => $branding['header_html'],
+    '{{FOOTER_HTML}}' => $branding['footer_html'],
+    '{{BRAND_COLOR}}' => htmlspecialchars($branding['brand_color'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'),
+    '{{BODY_CLASS}}' => htmlspecialchars($branding['body_class'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'),
+]);
+
+atomic_write_file($postIndexPath, $rendered);
+
+$lockHandle = acquire_manifest_lock($resolvedStateDir);
+try {
+    $entries = load_manifest_unlocked($resolvedStateDir);
+    $entries[$slug] = [
+        'slug' => $slug,
+        'title' => $title,
+        'description' => $metaDescription,
+        'url' => $publicUrl,
+    ];
+    save_manifest_and_feeds_unlocked($resolvedStateDir, $resolvedBlogDir, $entries, $baseUrl, $branding);
+} finally {
+    release_manifest_lock($lockHandle);
+}
+
+send_json(200, [
+    'ok' => true,
+    'action' => $action,
+    'slug' => $slug,
+    'url' => $publicUrl,
+]);
+
+```
+
+tests/test_branding_and_editor.py
+
+```python
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import socket
+import subprocess
+import time
+import urllib.request
+import uuid
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.branding import (
+    DEFAULT_BRAND_COLOR,
+    BrandingError,
+    fetch_website_html,
+    parse_branding_from_html,
+)
+from app.db.models import Clinic
+from app.db.session import create_db_engine, create_session_factory
+from app.main import create_app
+from publish.publisher import BridgePublisher, FaqEntry, PublishPayload
+from publish.worker import _render_sections_to_html
+
+TEST_DB_URL = os.getenv("TEST_DATABASE_URL") or os.getenv("DATABASE_URL")
+
+
+def _get_session_factory() -> sessionmaker[Session]:
+    if not TEST_DB_URL:
+        pytest.skip("DATABASE_URL / TEST_DATABASE_URL not set")
+    engine = create_db_engine(TEST_DB_URL)
+    return create_session_factory(engine)
+
+
+def _find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def test_parse_branding_from_html_rewrites_urls_strips_scripts_and_extracts_color() -> None:
+    sample_html = """
+    <!doctype html>
+    <html>
+      <head>
+        <meta name="theme-color" content="#1A5F7A">
+        <link rel="stylesheet" href="/assets/site.css">
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter">
+        <style>body { font-family: Inter, sans-serif; }</style>
+      </head>
+      <body class="dark bg-slate-950 text-white&quot;&gt;&lt;script&gt;">
+        <header class="site-header" onclick="evil()">
+          <a href="/about"><img src="/img/logo.png" alt="Logo" onerror="alert(1)"></a>
+          <script>alert("xss-header")</script>
+        </header>
+        <main><p>Welcome</p></main>
+        <footer class="site-footer">
+          <a href="contact.html">Contact</a>
+          <script>alert("xss-footer")</script>
+        </footer>
+      </body>
+    </html>
+    """
+    branding = parse_branding_from_html(sample_html, "https://clinic.example.com/blog/")
+
+    assert branding["brand_color"] == "#1a5f7a"
+    assert branding["body_class"] == "dark bg-slate-950 text-whitequotgtltscriptgt"
+    assert '"' not in branding["body_class"]
+    assert "<" not in branding["body_class"]
+    assert 'href="https://clinic.example.com/assets/site.css"' in branding["head_assets_html"]
+    assert "fonts.googleapis.com" in branding["head_assets_html"]
+    assert "<style>" in branding["head_assets_html"]
+
+    assert 'href="https://clinic.example.com/about"' in branding["header_html"]
+    assert 'src="https://clinic.example.com/img/logo.png"' in branding["header_html"]
+    assert "<script>" not in branding["header_html"]
+    assert "onclick=" not in branding["header_html"]
+    assert "onerror=" not in branding["header_html"]
+
+    assert 'href="https://clinic.example.com/blog/contact.html"' in branding["footer_html"]
+    assert "<script>" not in branding["footer_html"]
+
+
+def test_parse_branding_allowlists_tailwind_cdn_and_config_while_stripping_evil_scripts() -> None:
+    sample_html = """
+    <!doctype html>
+    <html>
+      <head>
+        <script src="https://cdn.tailwindcss.com?plugins=typography" onload="evil()"></script>
+        <script id="tailwind-config">
+          tailwind.config = {
+            theme: { extend: { colors: { brand: '#ff5500' } } }
+          };
+        </script>
+        <script>alert(1)</script>
+        <script src="https://evil.example.com/x.js"></script>
+        <script id="tailwind-config">tailwind.config = { x: eval("1") }</script>
+      </head>
+      <body class="bg-black text-white">
+        <header>
+          <a href="/">Brand</a>
+          <script src="https://cdn.tailwindcss.com"></script>
+        </header>
+      </body>
+    </html>
+    """
+    branding = parse_branding_from_html(sample_html, "https://agency.example.com/")
+    head = branding["head_assets_html"]
+
+    assert '<script src="https://cdn.tailwindcss.com?plugins=typography"></script>' in head
+    assert "onload=" not in head
+    assert '<script id="tailwind-config">tailwind.config = {' in head
+    assert "alert(1)" not in head
+    assert "evil.example.com" not in head
+    assert 'eval("1")' not in head
+    assert "<script" not in branding["header_html"]
+
+
+def test_parse_branding_nav_fallback_and_default_color() -> None:
+    sample_html = """
+    <html><head></head><body>
+      <nav><a href="/services">Services</a></nav>
+    </body></html>
+    """
+    branding = parse_branding_from_html(sample_html, "https://dental.example.com")
+    assert branding["brand_color"] == DEFAULT_BRAND_COLOR
+    assert branding["body_class"] == ""
+    assert "<nav>" in branding["header_html"]
+    assert 'href="https://dental.example.com/services"' in branding["header_html"]
+    assert branding["footer_html"] == ""
+
+
+def test_fetch_website_html_blocks_ssrf_and_non_http_schemes() -> None:
+    with pytest.raises(BrandingError, match="non-public IP"):
+        fetch_website_html("http://127.0.0.1/admin")
+
+    with pytest.raises(BrandingError, match="non-public IP"):
+        fetch_website_html("http://169.254.169.254/latest/meta-data/")
+
+    with pytest.raises(BrandingError, match="Unsupported URL scheme"):
+        fetch_website_html("file:///etc/passwd")
+
+
+def test_render_sections_to_html_allows_safe_figures_and_blocks_xss() -> None:
+    sections = [
+        {
+            "h2": "Stretching Routine",
+            "body_markdown": (
+                "Start slowly each morning.\n\n"
+                '<figure class="blog-img blog-img-center">'
+                '<img src="https://cdn.example.com/stretch.jpg" alt="Back stretch" onerror="alert(1)" />'
+                "<figcaption>Back stretch</figcaption>"
+                "</figure>\n\n"
+                '<img src="javascript:alert(2)" alt="bad" /><script>alert(3)</script>'
+            ),
+        }
+    ]
+    rendered = _render_sections_to_html(sections)
+    assert "<h2>Stretching Routine</h2>" in rendered
+    assert '<figure class="blog-img blog-img-center">' in rendered
+    assert 'src="https://cdn.example.com/stretch.jpg"' in rendered
+    assert "onerror=" not in rendered
+    assert "javascript:" not in rendered
+    assert "<script>" not in rendered
+
+
+def test_admin_clone_branding_endpoint_persists_branding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    factory = _get_session_factory()
+    monkeypatch.setenv("ADMIN_USERNAME", "admin")
+    monkeypatch.setenv("ADMIN_PASSWORD", "secret-pass")
+    monkeypatch.setenv("ADMIN_SESSION_SECRET", "session-secret-123")
+
+    fake_branding = {
+        "head_assets_html": '<link rel="stylesheet" href="https://clinic.example.com/site.css">',
+        "header_html": '<header><a href="https://clinic.example.com/">Home</a></header>',
+        "footer_html": "<footer>Clinic Footer</footer>",
+        "brand_color": "#2563eb",
+        "body_class": "dark bg-black",
+    }
+
+    app = create_app()
+    app.state.session_factory = factory
+    app.state.branding_cloner = lambda _url: fake_branding
+    client = TestClient(app)
+
+    clinic_id = uuid.uuid4()
+    with factory() as session:
+        clinic = Clinic(
+            id=clinic_id,
+            name="Brand Test Clinic",
+            website="https://clinic.example.com",
+            niche="physiotherapy",
+            timezone="Asia/Kolkata",
+            whatsapp_number="+15551234567",
+            whatsapp_consent=True,
+            whatsapp_consent_at=datetime.now(UTC),
+            bridge_url="https://clinic.example.com/bridge.php",
+            bridge_secret_encrypted="encrypted-placeholder",
+            profile={},
+        )
+        session.add(clinic)
+        session.commit()
+
+    try:
+        login_res = client.post(
+            "/admin/login",
+            data={"username": "admin", "password": "secret-pass"},
+            follow_redirects=False,
+        )
+        assert login_res.status_code == 303
+
+        edit_page = client.get(f"/admin/clinics/{clinic_id}/edit")
+        assert edit_page.status_code == 200
+        match = re.search(r'name="csrf_token" value="([^"]+)"', edit_page.text)
+        assert match is not None
+        csrf_token = match.group(1)
+
+        clone_res = client.post(
+            f"/admin/clinics/{clinic_id}/clone-branding",
+            data={"csrf_token": csrf_token},
+            follow_redirects=False,
+        )
+        assert clone_res.status_code == 303
+        assert "branding_cloned=1" in clone_res.headers["location"]
+
+        with factory() as session:
+            refreshed = session.query(Clinic).filter(Clinic.id == clinic_id).one()
+            assert isinstance(refreshed.profile, dict)
+            assert refreshed.profile.get("branding") == fake_branding
+    finally:
+        with factory() as session:
+            session.query(Clinic).filter(Clinic.id == clinic_id).delete()
+            session.commit()
+
+
+def test_bridge_php_renders_branding_faq_accordions_reading_time_and_grid_index(
+    tmp_path: Path,
+) -> None:
+    php_bin = shutil.which("php")
+    if not php_bin:
+        pytest.skip("php CLI not available on PATH")
+
+    docroot = tmp_path / "docroot"
+    docroot.mkdir()
+    shutil.copy2("bridge/bridge.php", docroot / "bridge.php")
+    shutil.copy2("bridge/template.html", docroot / "template.html")
+
+    secret = "bridge-branding-test-secret"
+    secret_file = tmp_path / "bridge_secret.txt"
+    secret_file.write_text(secret, encoding="utf-8")
+
+    clinic_id = uuid.uuid4()
+    port = _find_free_port()
+    env = os.environ.copy()
+    env["CLINIC_BRIDGE_SECRET_FILE"] = str(secret_file)
+    env["CLINIC_BRIDGE_CLINIC_ID"] = str(clinic_id)
+    env["CLINIC_BRIDGE_STATE_DIR"] = str(tmp_path / "state")
+
+    proc = subprocess.Popen(
+        [php_bin, "-S", f"127.0.0.1:{port}", "-t", str(docroot)],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    time.sleep(0.5)
+
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+        publisher = BridgePublisher(
+            bridge_url=f"{base_url}/bridge.php",
+            bridge_secret=secret,
+            clinic_id=clinic_id,
+        )
+        payload = PublishPayload(
+            slug="knee-rehab-guide",
+            title="Knee Rehab Guide",
+            meta_description="Safe knee rehab exercises.",
+            body_html=(
+                "<p>Follow these exercises daily for steady knee mobility improvement.</p>"
+                '<figure class="blog-img blog-img-center">'
+                '<img src="https://cdn.example.com/knee.jpg" alt="Knee exercise" onerror="alert(1)" />'
+                "<figcaption>Knee exercise</figcaption>"
+                "</figure>"
+                '<img src="javascript:alert(2)" alt="Bad image" />'
+            ),
+            faqs=[
+                FaqEntry(
+                    question="How often should I do knee rehab exercises?",
+                    answer="Most patients start with 10 minutes once a day.",
+                )
+            ],
+            published_at="2026-12-16T09:00:00+00:00",
+            author_name="Apex Physio",
+            branding={
+                "head_assets_html": (
+                    '<link rel="stylesheet" href="https://clinic.example.com/style.css">'
+                    '<script src="https://cdn.tailwindcss.com"></script>'
+                    '<script id="tailwind-config">tailwind.config = { theme: { extend: {} } };</script>'
+                    '<script src="https://evil.example.com/x.js"></script>'
+                    "<script>alert(9)</script>"
+                ),
+                "header_html": '<header class="clinic-hdr"><a href="https://clinic.example.com/">Clinic Home</a><script>alert(8)</script></header>',
+                "footer_html": '<footer class="clinic-ftr">All rights reserved</footer>',
+                "brand_color": "#1d4ed8",
+                "body_class": "dark bg-neutral-950 text-white",
+            },
+        )
+        res = publisher.publish(payload)
+        assert res.ok is True
+
+        with urllib.request.urlopen(res.url, timeout=5) as resp:
+            page_html = resp.read().decode("utf-8")
+
+        assert '<body class="dark bg-neutral-950 text-white">' in page_html
+        assert "--clinic-brand-color: #1d4ed8;" in page_html
+        assert 'href="https://clinic.example.com/style.css"' in page_html
+        assert '<script src="https://cdn.tailwindcss.com"></script>' in page_html
+        assert '<script id="tailwind-config">tailwind.config = { theme: { extend: {} } };</script>' in page_html
+        assert "evil.example.com" not in page_html
+        assert "Clinic Home" in page_html
+        assert "All rights reserved" in page_html
+        assert "By Apex Physio" in page_html
+        assert "Dec 16, 2026" in page_html
+        assert "1 min read" in page_html
+        assert '<details class="bt-faq-accordion">' in page_html
+        assert "<summary>How often should I do knee rehab exercises?</summary>" in page_html
+        assert '<figure class="blog-img blog-img-center">' in page_html
+        assert 'src="https://cdn.example.com/knee.jpg"' in page_html
+        assert "onerror=" not in page_html
+        assert "javascript:alert" not in page_html
+        assert "alert(8)" not in page_html
+        assert "alert(9)" not in page_html
+
+        with urllib.request.urlopen(f"{base_url}/blog/index.html", timeout=5) as idx_resp:
+            index_html = idx_resp.read().decode("utf-8")
+
+        assert 'class="bt-grid"' in index_html
+        assert 'class="bt-card"' in index_html
+        assert "Knee Rehab Guide" in index_html
+        assert '<body class="dark bg-neutral-950 text-white">' in index_html
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+
+def test_bridge_php_preserve_index_does_not_overwrite_custom_index(tmp_path: Path) -> None:
+    php_bin = shutil.which("php")
+    if not php_bin:
+        pytest.skip("php CLI not available on PATH")
+
+    docroot = tmp_path / "docroot"
+    blog_dir = docroot / "blog"
+    blog_dir.mkdir(parents=True)
+    shutil.copy2("bridge/bridge.php", docroot / "bridge.php")
+    shutil.copy2("bridge/template.html", docroot / "template.html")
+
+    custom_index = "<!doctype html><html><body><h1>Custom Agency Blog Index</h1></body></html>"
+    custom_sitemap = '<?xml version="1.0" encoding="UTF-8"?><urlset><custom/></urlset>'
+    (blog_dir / "index.html").write_text(custom_index, encoding="utf-8")
+    (blog_dir / "sitemap.xml").write_text(custom_sitemap, encoding="utf-8")
+
+    secret = "bridge-preserve-secret"
+    secret_file = tmp_path / "bridge_secret.txt"
+    secret_file.write_text(secret, encoding="utf-8")
+
+    clinic_id = uuid.uuid4()
+    port = _find_free_port()
+    env = os.environ.copy()
+    env["CLINIC_BRIDGE_SECRET_FILE"] = str(secret_file)
+    env["CLINIC_BRIDGE_CLINIC_ID"] = str(clinic_id)
+    env["CLINIC_BRIDGE_STATE_DIR"] = str(tmp_path / "state")
+    env["CLINIC_BRIDGE_PRESERVE_INDEX"] = "1"
+
+    proc = subprocess.Popen(
+        [php_bin, "-S", f"127.0.0.1:{port}", "-t", str(docroot)],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    time.sleep(0.5)
+
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+        publisher = BridgePublisher(
+            bridge_url=f"{base_url}/bridge.php",
+            bridge_secret=secret,
+            clinic_id=clinic_id,
+        )
+        res = publisher.publish(
+            PublishPayload(
+                slug="preserved-index-post",
+                title="Preserved Index Post",
+                meta_description="Should not overwrite custom index.",
+                body_html="<p>Article content here.</p>",
+            )
+        )
+        assert res.ok is True
+        assert (blog_dir / "preserved-index-post" / "index.html").is_file()
+        assert (blog_dir / "index.html").read_text(encoding="utf-8") == custom_index
+        assert (blog_dir / "sitemap.xml").read_text(encoding="utf-8") == custom_sitemap
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+```
+
+### Commands to Run
+
+```powershell
+# 1. Run test suite (ignoring test_migrations.py if live DB data is present)
+uv run pytest --ignore=tests/test_migrations.py
+
+# 2. Run offline E2E test suite
+.\scripts\e2e.ps1
+
+# 3. Run lint, formatting, and strict type checks
+uv run ruff check .
+uv run ruff format --check .
+uv run mypy .
+
+```
+
+### Assumptions & Uncertainties
+
+* **Assumptions:**
+* Only `<script src="[https://cdn.tailwindcss.com](https://cdn.tailwindcss.com)...">` (empty body, exact `cdn.tailwindcss.com` host over `https://`) and `<script id="tailwind-config">tailwind.config = { ... }</script>` (balanced braces, no forbidden tokens) are allowlisted in `head_assets_html`; all other `<script>` tags in `<head>`, `<header>`, `<nav>`, and `<footer>` are stripped.
+* Both Python (`app/branding.py`) and PHP (`bridge/bridge.php`) enforce the exact same allowlist for defense-in-depth.
+
+
+* **Uncertainties:**
+* None.
+</USER_REQUEST>
+<ADDITIONAL_METADATA>
+The current local time is: 2026-12-16T18:09:12+05:30.
+
+The user's current state is as follows:
+Active Document: user is viewing tab agent-tab-10 (https://gemini.google.com/u/0/app/1f34f2c37a7b4c08, "Comprehensive Security, Error Handling, and Idempotency Overhaul for WhatsApp Module SUMMARY: - **Stored XSS Remediation & CSP**: Completely removed ` - Google Gemini") (LANGUAGE_UNSPECIFIED)
+</ADDITIONAL_METADATA>

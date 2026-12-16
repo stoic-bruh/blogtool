@@ -391,6 +391,121 @@ function sanitize_html(string $html): string
     return $out;
 }
 
+function has_balanced_braces(string $text): bool
+{
+    $depth = 0;
+    $inString = null;
+    $escaped = false;
+    $started = false;
+    $endIdx = -1;
+    $len = strlen($text);
+
+    for ($i = 0; $i < $len; $i++) {
+        $ch = $text[$i];
+        if ($inString !== null) {
+            if ($escaped) {
+                $escaped = false;
+            } elseif ($ch === '\\') {
+                $escaped = true;
+            } elseif ($ch === $inString) {
+                $inString = null;
+            }
+            continue;
+        }
+
+        if ($ch === "'" || $ch === '"') {
+            $inString = $ch;
+        } elseif ($ch === '{') {
+            $started = true;
+            $depth++;
+        } elseif ($ch === '}') {
+            $depth--;
+            if ($depth < 0) {
+                return false;
+            }
+            if ($depth === 0 && $started) {
+                $endIdx = $i;
+                break;
+            }
+        }
+    }
+
+    if (!$started || $depth !== 0 || $inString !== null || $endIdx === -1) {
+        return false;
+    }
+
+    $trailing = trim(substr($text, $endIdx + 1));
+    return $trailing === '' || $trailing === ';';
+}
+
+function is_safe_tailwind_config(string $rawBody): bool
+{
+    $trimmed = trim($rawBody);
+    if ($trimmed === '') {
+        return false;
+    }
+    if (preg_match('/^tailwind\.config\s*=\s*\{/', $trimmed) !== 1) {
+        return false;
+    }
+    if (preg_match('/(<|>|<\/|\beval\s*\(|\bFunction\s*\(|\bimport\s*\(|;\s*function\b|\bdocument\.|\bwindow\.|\bfetch\s*\()/i', $trimmed) === 1) {
+        return false;
+    }
+    $braceStart = strpos($trimmed, '{');
+    if ($braceStart === false) {
+        return false;
+    }
+    return has_balanced_braces(substr($trimmed, $braceStart));
+}
+
+function is_allowed_tailwind_head_script(DOMElement $node): bool
+{
+    $src = trim($node->getAttribute('src'));
+    $id = trim($node->getAttribute('id'));
+    $body = $node->textContent ?? '';
+
+    if ($src !== '') {
+        if (trim($body) !== '') {
+            return false;
+        }
+        if (!is_valid_http_url($src)) {
+            return false;
+        }
+        $scheme = strtolower((string)parse_url($src, PHP_URL_SCHEME));
+        $host = strtolower((string)parse_url($src, PHP_URL_HOST));
+        if ($scheme !== 'https' || $host !== 'cdn.tailwindcss.com') {
+            return false;
+        }
+        // Strip all attributes except src
+        $attrNames = [];
+        foreach ($node->attributes as $attr) {
+            if ($attr instanceof DOMAttr) {
+                $attrNames[] = $attr->name;
+            }
+        }
+        foreach ($attrNames as $name) {
+            $node->removeAttribute($name);
+        }
+        $node->setAttribute('src', $src);
+        return true;
+    }
+
+    if ($id === 'tailwind-config' && is_safe_tailwind_config($body)) {
+        $attrNames = [];
+        foreach ($node->attributes as $attr) {
+            if ($attr instanceof DOMAttr) {
+                $attrNames[] = $attr->name;
+            }
+        }
+        foreach ($attrNames as $name) {
+            $node->removeAttribute($name);
+        }
+        $node->setAttribute('id', 'tailwind-config');
+        return true;
+    }
+
+    return false;
+}
+
 function sanitize_branding_fragment(string $html, bool $allowHeadTags): string
 {
     if (trim($html) === '') {
@@ -408,10 +523,18 @@ function sanitize_branding_fragment(string $html, bool $allowHeadTags): string
 
     $xpath = new DOMXPath($dom);
     $blockedQuery = $allowHeadTags
-        ? '//script|//iframe|//object|//embed'
+        ? '//iframe|//object|//embed'
         : '//script|//iframe|//object|//embed|//style|//link|//meta';
     foreach ($xpath->query($blockedQuery) ?: [] as $node) {
         $node->parentNode?->removeChild($node);
+    }
+
+    if ($allowHeadTags) {
+        foreach ($xpath->query('//script') ?: [] as $scriptNode) {
+            if (!$scriptNode instanceof DOMElement || !is_allowed_tailwind_head_script($scriptNode)) {
+                $scriptNode->parentNode?->removeChild($scriptNode);
+            }
+        }
     }
 
     foreach ($xpath->query('//@*') ?: [] as $attr) {

@@ -86,6 +86,41 @@ def test_parse_branding_from_html_rewrites_urls_strips_scripts_and_extracts_colo
     assert "<script>" not in branding["footer_html"]
 
 
+def test_parse_branding_allowlists_tailwind_cdn_and_config_while_stripping_evil_scripts() -> None:
+    sample_html = """
+    <!doctype html>
+    <html>
+      <head>
+        <script src="https://cdn.tailwindcss.com?plugins=typography" onload="evil()"></script>
+        <script id="tailwind-config">
+          tailwind.config = {
+            theme: { extend: { colors: { brand: '#ff5500' } } }
+          };
+        </script>
+        <script>alert(1)</script>
+        <script src="https://evil.example.com/x.js"></script>
+        <script id="tailwind-config">tailwind.config = { x: eval("1") }</script>
+      </head>
+      <body class="bg-black text-white">
+        <header>
+          <a href="/">Brand</a>
+          <script src="https://cdn.tailwindcss.com"></script>
+        </header>
+      </body>
+    </html>
+    """
+    branding = parse_branding_from_html(sample_html, "https://agency.example.com/")
+    head = branding["head_assets_html"]
+
+    assert '<script src="https://cdn.tailwindcss.com?plugins=typography"></script>' in head
+    assert "onload=" not in head
+    assert '<script id="tailwind-config">tailwind.config = {' in head
+    assert "alert(1)" not in head
+    assert "evil.example.com" not in head
+    assert 'eval("1")' not in head
+    assert "<script" not in branding["header_html"]
+
+
 def test_parse_branding_nav_fallback_and_default_color() -> None:
     sample_html = """
     <html><head></head><body>
@@ -273,6 +308,10 @@ def test_bridge_php_renders_branding_faq_accordions_reading_time_and_grid_index(
             branding={
                 "head_assets_html": (
                     '<link rel="stylesheet" href="https://clinic.example.com/style.css">'
+                    '<script src="https://cdn.tailwindcss.com"></script>'
+                    '<script id="tailwind-config">'
+                    "tailwind.config = { theme: { extend: {} } };</script>"
+                    '<script src="https://evil.example.com/x.js"></script>'
                     "<script>alert(9)</script>"
                 ),
                 "header_html": (
@@ -294,6 +333,12 @@ def test_bridge_php_renders_branding_faq_accordions_reading_time_and_grid_index(
         assert '<body class="dark bg-neutral-950 text-white">' in page_html
         assert "--clinic-brand-color: #1d4ed8;" in page_html
         assert 'href="https://clinic.example.com/style.css"' in page_html
+        assert '<script src="https://cdn.tailwindcss.com"></script>' in page_html
+        assert (
+            '<script id="tailwind-config">tailwind.config = { theme: { extend: {} } };</script>'
+            in page_html
+        )
+        assert "evil.example.com" not in page_html
         assert "Clinic Home" in page_html
         assert "All rights reserved" in page_html
         assert "By Apex Physio" in page_html

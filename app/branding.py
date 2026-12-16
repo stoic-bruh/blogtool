@@ -22,6 +22,11 @@ _CSS_BRAND_VAR_RE = re.compile(
     re.IGNORECASE,
 )
 _INVALID_BODY_CLASS_RE = re.compile(r"[^a-zA-Z0-9 _:/-]+")
+_TAILWIND_CONFIG_PREFIX_RE = re.compile(r"^tailwind\.config\s*=\s*\{")
+_TAILWIND_CONFIG_FORBIDDEN_RE = re.compile(
+    r"(<|>|</|\beval\s*\(|\bFunction\s*\(|\bimport\s*\(|;\s*function\b|\bdocument\.|\bwindow\.|\bfetch\s*\()",
+    re.IGNORECASE,
+)
 _STRIPPED_BLOCK_TAGS: frozenset[str] = frozenset({"script", "iframe", "object", "embed"})
 _VOID_TAGS: frozenset[str] = frozenset(
     {
@@ -152,6 +157,69 @@ def _sanitize_body_class(raw_class: str) -> str:
     return " ".join(cleaned.split())
 
 
+def _is_allowed_tailwind_cdn_url(raw_src: str) -> str | None:
+    cleaned = raw_src.strip()
+    if not cleaned:
+        return None
+    parsed = urllib.parse.urlsplit(cleaned)
+    if parsed.scheme.lower() != "https":
+        return None
+    if (parsed.hostname or "").lower() != "cdn.tailwindcss.com":
+        return None
+    return cleaned
+
+
+def _has_balanced_braces(text: str) -> bool:
+    depth = 0
+    in_string: str | None = None
+    escaped = False
+    started = False
+    end_idx = -1
+
+    for idx, ch in enumerate(text):
+        if in_string is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_string:
+                in_string = None
+            continue
+
+        if ch in {"'", '"'}:
+            in_string = ch
+        elif ch == "{":
+            started = True
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth < 0:
+                return False
+            if depth == 0 and started:
+                end_idx = idx
+                break
+
+    if not started or depth != 0 or in_string is not None or end_idx == -1:
+        return False
+
+    trailing = text[end_idx + 1 :].strip()
+    return trailing in {"", ";"}
+
+
+def _is_safe_tailwind_config(raw_body: str) -> bool:
+    trimmed = raw_body.strip()
+    if not trimmed:
+        return False
+    if not _TAILWIND_CONFIG_PREFIX_RE.match(trimmed):
+        return False
+    if _TAILWIND_CONFIG_FORBIDDEN_RE.search(trimmed):
+        return False
+    brace_start = trimmed.find("{")
+    if brace_start == -1:
+        return False
+    return _has_balanced_braces(trimmed[brace_start:])
+
+
 def _rewrite_url_attr(value: str, base_url: str) -> str | None:
     cleaned = value.strip()
     if not cleaned:
@@ -197,6 +265,10 @@ class _BrandingHTMLParser(HTMLParser):
         self._body_seen = False
         self._in_style = False
         self._current_style_parts: list[str] = []
+
+        self._script_mode: str | None = None  # "tailwind_cdn" | "tailwind_config"
+        self._script_src: str | None = None
+        self._script_parts: list[str] = []
 
         self._capture_target: str | None = None
         self._capture_depth = 0
@@ -250,6 +322,21 @@ class _BrandingHTMLParser(HTMLParser):
             self._in_style = True
             self._current_style_parts = [f"<style{_format_attrs(attrs, self._base_url)}>"]
 
+        if lower == "script" and self._capture_target is None and self._script_mode is None:
+            src_val = attr_map.get("src", "").strip()
+            id_val = attr_map.get("id", "").strip()
+            allowed_cdn = _is_allowed_tailwind_cdn_url(src_val)
+            if allowed_cdn is not None:
+                self._script_mode = "tailwind_cdn"
+                self._script_src = allowed_cdn
+                self._script_parts = []
+                return
+            if id_val == "tailwind-config" and not src_val:
+                self._script_mode = "tailwind_config"
+                self._script_src = None
+                self._script_parts = []
+                return
+
         if self._capture_target is None:
             if lower == "header" and not self._header_done:
                 self._capture_target = "header"
@@ -288,6 +375,18 @@ class _BrandingHTMLParser(HTMLParser):
     def handle_endtag(self, tag: str) -> None:
         lower = tag.lower()
 
+        if lower == "script" and self._script_mode is not None:
+            body = "".join(self._script_parts)
+            if self._script_mode == "tailwind_cdn" and self._script_src and not body.strip():
+                safe_src = html.escape(self._script_src, quote=True)
+                self.head_assets.append(f'<script src="{safe_src}"></script>')
+            elif self._script_mode == "tailwind_config" and _is_safe_tailwind_config(body):
+                self.head_assets.append(f'<script id="tailwind-config">{body.strip()}</script>')
+            self._script_mode = None
+            self._script_src = None
+            self._script_parts = []
+            return
+
         if lower == "style" and self._in_style:
             self._in_style = False
             self._current_style_parts.append("</style>")
@@ -321,6 +420,9 @@ class _BrandingHTMLParser(HTMLParser):
                 self._capture_depth = 0
 
     def handle_data(self, data: str) -> None:
+        if self._script_mode is not None:
+            self._script_parts.append(data)
+            return
         if self._in_style:
             self._current_style_parts.append(data)
             self.css_texts.append(data)
@@ -331,6 +433,9 @@ class _BrandingHTMLParser(HTMLParser):
 
     def handle_entityref(self, name: str) -> None:
         ref = f"&{name};"
+        if self._script_mode is not None:
+            self._script_parts.append(ref)
+            return
         if self._in_style:
             self._current_style_parts.append(ref)
         if self._capture_target is not None and self._skip_depth == 0:
@@ -340,6 +445,9 @@ class _BrandingHTMLParser(HTMLParser):
 
     def handle_charref(self, name: str) -> None:
         ref = f"&#{name};"
+        if self._script_mode is not None:
+            self._script_parts.append(ref)
+            return
         if self._in_style:
             self._current_style_parts.append(ref)
         if self._capture_target is not None and self._skip_depth == 0:
