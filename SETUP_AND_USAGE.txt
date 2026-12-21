@@ -1,0 +1,153 @@
+================================================================================
+AUTONOMOUS CLINIC BLOG SERVICE (blogtool) — SETUP & USAGE GUIDE
+================================================================================
+
+This app automatically plans, drafts, fact-checks, previews, and publishes blog
+articles for clinics (or other service businesses) directly to their websites.
+
+--------------------------------------------------------------------------------
+1. WHAT YOU NEED INSTALLED
+--------------------------------------------------------------------------------
+- Python 3.12 (managed automatically by uv)
+- uv (https://docs.astral.sh/uv/)
+- Docker Desktop (for the PostgreSQL + pgvector database)
+- Git (optional, if cloning from GitHub)
+
+--------------------------------------------------------------------------------
+2. FIRST-TIME SETUP
+--------------------------------------------------------------------------------
+Step 1: Open a terminal inside the project folder (`blogtool`).
+
+Step 2: Install Python dependencies:
+    uv sync
+
+Step 3: Create a `.env` file in the root folder and fill in your own values.
+        (Never share your `.env` file or commit it to Git.)
+
+        Minimum variables for FREE Gemini-only mode:
+            DATABASE_URL=postgresql+psycopg://clinic_blog:change_me@localhost:5432/clinic_blog
+            APP_ENV=development
+            APP_HOST=127.0.0.1
+            APP_PORT=8000
+            LOG_LEVEL=INFO
+
+            # Free Gemini-only mode (no OpenAI or DataForSEO cost)
+            MODEL_CONFIG_PATH=config/models.free.yaml
+            GEMINI_API_KEY=your-gemini-api-key
+
+            # Security keys (generate your own random values)
+            BRIDGE_ENCRYPTION_KEY=your-fernet-key
+            ADMIN_USERNAME=admin
+            ADMIN_PASSWORD=your-strong-password
+            ADMIN_SESSION_SECRET=your-long-random-secret
+            PREVIEW_SIGNING_SECRET=your-long-random-secret
+            APP_BASE_URL=http://127.0.0.1:8000
+
+        To generate a valid Fernet key for BRIDGE_ENCRYPTION_KEY:
+            uv run python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+
+        Optional — Paid Mode (default if MODEL_CONFIG_PATH is not set):
+            Unset MODEL_CONFIG_PATH (uses config/models.yaml) and also add:
+            OPENAI_API_KEY=your-openai-api-key
+            DATAFORSEO_LOGIN=your-dataforseo-login
+            DATAFORSEO_PASSWORD=your-dataforseo-password
+
+        Optional — WhatsApp Previews & HOLD Alerts:
+            WHATSAPP_ACCESS_TOKEN=your-meta-token
+            WHATSAPP_PHONE_NUMBER_ID=your-phone-number-id
+            WHATSAPP_VERIFY_TOKEN=your-verify-token
+            WHATSAPP_APP_SECRET=your-meta-app-secret
+            ADMIN_WHATSAPP_PHONE=+15551234567
+
+Step 4: Make sure Docker Desktop is running, then start PostgreSQL:
+    docker compose up -d
+
+Step 5: Run database migrations:
+    uv run alembic upgrade head
+
+--------------------------------------------------------------------------------
+3. RUNNING THE APP
+--------------------------------------------------------------------------------
+Start the API & Admin UI (Windows PowerShell / Mac / Linux):
+    uv run --env-file .env uvicorn app.main:app --reload
+
+Then open in your browser:
+    - Health Check:  http://127.0.0.1:8000/health
+    - Admin Login:   http://127.0.0.1:8000/admin/login
+
+Log in using your ADMIN_USERNAME and ADMIN_PASSWORD from `.env`.
+
+(Note: On Windows, if port 8000 is blocked or in use, add `--port 8080` and
+open http://127.0.0.1:8080/admin/login.)
+
+--------------------------------------------------------------------------------
+4. HOW TO USE THE APP (WORKFLOW)
+--------------------------------------------------------------------------------
+1. Add a Clinic
+   - Go to the Admin UI and create a clinic profile.
+   - Fill in its niche, city/state/country, services, website URL, and common
+     patient questions. The AI uses these details to plan relevant topics.
+
+2. (Optional) Clone Website Branding
+   - On the Edit Clinic page, click "Clone Website Branding".
+   - The app safely fetches the clinic's homepage styling (header, footer, CSS,
+     brand color) so published blog posts match the main website automatically.
+
+3. Add Approved Source Documents
+   - Upload or add trusted facts/source text for the clinic.
+   - Articles are ONLY drafted from these approved sources so the AI does not
+     make up facts.
+
+4. Set Up the Publishing Bridge on the Client's Website
+   - Upload `bridge/bridge.php` and `bridge/template.html` to the client's
+     hosting (cPanel / PHP 8.6-compatible server).
+   - Store the bridge secret file OUTSIDE `public_html` (for example in
+     `/home/<username>/blog_bridge/secret.txt`) and configure it via `.htaccess`:
+         SetEnv CLINIC_BRIDGE_SECRET_FILE /home/<username>/blog_bridge/secret.txt
+         SetEnv CLINIC_BRIDGE_TEMPLATE /home/<username>/blog_bridge/template.html
+         SetEnv CLINIC_BRIDGE_NONCE_DIR /home/<username>/blog_bridge/nonces
+   - Optional: add `SetEnv CLINIC_BRIDGE_PRESERVE_INDEX 1` if you want to keep
+     an existing `/blog/index.html` and `/blog/sitemap.xml` untouched.
+   - Enter the bridge URL and matching secret inside the clinic's Admin settings.
+
+5. Plan, Draft, Fact-Check & Edit
+   - Plan monthly topics (uses DataForSEO in paid mode, or the clinic's own
+     services/questions in free Gemini mode) and skip duplicate topics.
+   - Generate a draft (3 passes: brief -> outline -> full draft with FAQs and
+     source-linked claims).
+   - Fact-check/verify the draft against the approved sources and quality rules.
+   - Review or edit the post in the Admin post editor (supports bold, italic,
+     links, bullet lists, and aligned images).
+
+6. Preview, HOLD & Publish
+   - If WhatsApp is configured, a preview link is sent 24 hours before publish.
+     Replying HOLD stops that post from publishing.
+   - When published, the app pushes the finished HTML to the client's site via
+     `bridge/bridge.php`, verifies the live page, and sends the confirmation link.
+
+--------------------------------------------------------------------------------
+5. USEFUL COMMANDS
+--------------------------------------------------------------------------------
+Run the test suite:
+    uv run pytest
+
+Run the offline end-to-end test (uses fake providers, no API cost):
+    .\scripts\e2e.ps1
+
+Run lint, format check, and strict type checks:
+    uv run ruff check .
+    uv run ruff format --check .
+    uv run mypy .
+
+Back up the database:
+    Windows: .\scripts\backup_db.ps1
+    Linux:   bash scripts/backup_db.sh
+
+--------------------------------------------------------------------------------
+6. MORE DOCUMENTATION
+--------------------------------------------------------------------------------
+- README.md          — Technical overview & environment variable table
+- docs/RUNBOOK.md    — Operations & troubleshooting guide
+- config/models.yaml      — Default paid model configuration
+- config/models.free.yaml — Free Gemini-only model configuration
+================================================================================
